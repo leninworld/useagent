@@ -1,5 +1,5 @@
 import { ENGINE_IDS, type EngineId } from "../db/schema";
-import { modelOfferedTo } from "../provider-gateway/provider-accounts";
+import { catalogAccount, modelOfferedTo } from "../provider-gateway/provider-accounts";
 import {
   allowedModelsForEngine,
   defaultModelForEngine,
@@ -404,6 +404,35 @@ export function engineModelsForReadyEngines(
       .filter((model) => modelProviderReadyForEngine(engine, model, env) && modelOfferedTo(engine, model, account, env));
   }
   return models;
+}
+
+export async function modelNotAllowedBody(
+  engine: EngineId,
+  model: string,
+  userId: string | null | undefined,
+  env: Record<string, string | undefined> = process.env,
+  emailOf?: (userId: string) => Promise<string | null>,
+  extraAcceptedModels: readonly string[] = [],
+) {
+  let account: string | null = null;
+  try {
+    account = await catalogAccount(userId, env, emailOf);
+  } catch {
+    // A refusal must remain useful even when the account catalog cannot be read.
+    // Nobody's catalog keeps restricted providers hidden.
+  }
+  const models = [...new Set([
+    ...allowedModelsForEngine(engine, env)
+      .filter((candidate) => modelOfferedTo(engine, candidate, account, env)),
+    ...extraAcceptedModels,
+  ])];
+  const modelCodePoints = Array.from(model);
+  const shownModel = modelCodePoints.length > 64 ? `${modelCodePoints.slice(0, 64).join("")}...` : model;
+  const engineLabel = (ENGINE_DISPLAY_NAMES as Partial<Record<EngineId, string>>)[engine] ?? engine;
+  const message = models.length > 0
+    ? `${shownModel} is not offered for ${engineLabel}. Pick one of the listed models.`
+    : `${shownModel} is not offered for ${engineLabel}. No model is offered for ${engineLabel} right now.`;
+  return { error: "model_not_allowed" as const, engine, model, message, models };
 }
 
 export function engineModelsForConfiguredEngines(

@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { isUniqueViolation } from "../db/pg-errors";
 import type { AppEnv } from "../http";
 import { orgScope } from "../middleware/org";
-import { engineResolutionErrorBody, resolveAcceptedEngine } from "../runs/engine-readiness";
+import { engineResolutionErrorBody, modelNotAllowedBody, resolveAcceptedEngine } from "../runs/engine-readiness";
 import { isModelAllowedForEngine } from "../runs/model-policy";
 import { modelOfferedToUser } from "../provider-gateway/provider-accounts";
 import { handleRunCreate } from "../runs/routes";
@@ -109,7 +109,14 @@ async function checkPreset(orgId: string, input: BotInput, userId: string | null
   const engine = resolveAcceptedEngine(input.engine);
   if (!engine.ok) return { status: engine.status, body: { ...engineResolutionErrorBody(engine), field: "engine" } };
   if (!(await modelOffered(input, userId))) {
-    return { status: 400, body: { error: "model_not_allowed", field: "model", reason: `${input.model} is not offered for ${input.engine}` } };
+    return {
+      status: 400,
+      body: {
+        ...await modelNotAllowedBody(input.engine, input.model!, userId),
+        field: "model",
+        reason: `${input.model} is not offered for ${input.engine}`,
+      },
+    };
   }
   const skillId = input.skillIds[0];
   if (skillId) {

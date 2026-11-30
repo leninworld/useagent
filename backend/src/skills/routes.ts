@@ -25,6 +25,7 @@ import { defaultModelForEngine, isModelAllowedForEngine } from "../runs/model-po
 import { modelOfferedToUser } from "../provider-gateway/provider-accounts";
 import {
   engineResolutionErrorBody,
+  modelNotAllowedBody,
   modelProviderReadyForEngine,
   resolveAcceptedEngine,
 } from "../runs/engine-readiness";
@@ -304,7 +305,7 @@ skillsRoutes.post("/:id/run", runCreateBodyLimit, async (c) => {
       ? body.model.trim()
       : defaultModelForEngine(engine);
   if (!isModelAllowedForEngine(engine, model) || !(await modelOfferedToUser(engine, model, c.get("userId")))) {
-    return c.json({ error: "model_not_allowed", engine, model }, 400);
+    return c.json(await modelNotAllowedBody(engine, model, c.get("userId")), 400);
   }
 
   const intent: RunCommandIntent = {

@@ -13,6 +13,7 @@ import {
 import { captureChatExchange } from "./capture";
 import { chatModelCatalog } from "./models";
 import { modelOfferedToUser } from "../provider-gateway/provider-accounts";
+import { modelNotAllowedBody } from "../runs/engine-readiness";
 import { CHAT_SYSTEM_PROMPT } from "./prompt";
 import { retrieveChatContext } from "./retrieve";
 import { chatLlmEnabled, chatModel, type ChatMessage } from "./stream";
@@ -87,7 +88,7 @@ chatRoutes.post("/", async (c) => {
   const model =
     typeof body.model === "string" && body.model.trim() ? body.model.trim() : chatModel();
   if (!chatModelCatalog().models.some((candidate) => candidate.value === model) || !(await modelOfferedToUser("chat", model, c.get("userId")))) {
-    return c.json({ error: "model_not_allowed" }, 400);
+    return c.json(await modelNotAllowedBody("chat", model, c.get("userId")), 400);
   }
   const memoryScope: MemoryScope = isMemoryScope(body.memoryScope) ? body.memoryScope : "org";
 

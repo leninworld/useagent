@@ -22,6 +22,7 @@ import {
 import { modelOfferedToUser } from "../provider-gateway/provider-accounts";
 import {
   engineResolutionErrorBody,
+  modelNotAllowedBody,
   modelProviderReadinessErrorBody,
   modelProviderReadyForEngine,
   resolveAcceptedEngine,
@@ -155,7 +156,7 @@ export async function resolveFleetBatchTasks(
     const engine = engineResolution.engine;
     const model = task.model ?? defaultModelForEngine(engine);
     if (!isModelAllowedForEngine(engine, model) || !(await modelOfferedToUser(engine, model, actorId))) {
-      return { ok: false, status: 400, body: { error: "model_not_allowed", engine, model, index } };
+      return { ok: false, status: 400, body: { ...await modelNotAllowedBody(engine, model, actorId), index } };
     }
     if (!modelProviderReadyForEngine(engine, model)) {
       return {
