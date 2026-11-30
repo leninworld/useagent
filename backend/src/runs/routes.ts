@@ -68,7 +68,7 @@ import { registerRunChangesRoute } from "./changes-route";
 import type { ApiStep } from "./repo";
 import { defaultModelForEngine, isReplyModelAllowedForEngine, replyModelAdmittedForUser } from "./model-policy";
 import {
-  engineResolutionErrorBody,
+  engineResolutionErrorBody, modelNotAllowedBody,
   modelProviderReadinessErrorBody,
   modelProviderReadyForEngine,
 } from "./engine-readiness";
@@ -351,7 +351,7 @@ export async function handleRunCreate(
       : defaultModelForEngine(engine);
   const model = requestedModel ?? inheritedModel;
   if (!(await replyModelAdmittedForUser(engine, model, parentModel, c.get("userId")))) {
-    return c.json({ error: "model_not_allowed", engine, model }, 400);
+    return c.json(await modelNotAllowedBody(engine, model, c.get("userId")), 400);
   }
   const actor = c.get("userId") ? { orgId: c.get("orgId"), userId: c.get("userId") as string } : null;
   const effort = resolveReasoningEffort(body.reasoning_effort, await reasoningEffortSupportForRun(engine, model, actor), parentReasoningEffort);

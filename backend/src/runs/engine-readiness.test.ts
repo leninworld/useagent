@@ -11,6 +11,7 @@ import {
   engineReadiness,
   modelProviderReadyForEngine,
   modelProviderReadinessErrorBody,
+  modelNotAllowedBody,
   persistedEngineModelReadyForDispatch,
   readyUserFacingEngines,
   resolveAcceptedEngine,
@@ -229,6 +230,106 @@ describe("engine readiness advertisement", () => {
       "dots-studio/dots-3-note-preview:free",
       "nvidia/nemotron-3-super-120b-a12b:free",
     ]);
+  });
+
+  test("a model refusal lists the allowed models for its engine", async () => {
+    const body = await modelNotAllowedBody("chat", "unknown/model", "user-1", PROD, async () => {
+      throw new Error("an unrestricted catalog must not read the account");
+    });
+
+    expect(body).toEqual({
+      error: "model_not_allowed",
+      engine: "chat",
+      model: "unknown/model",
+      message: "unknown/model is not offered for Chat. Pick one of the listed models.",
+      models: [
+        "anthropic/claude-sonnet-5",
+        "anthropic/claude-opus-4.8",
+        "anthropic/claude-haiku-4.5",
+        "z-ai/glm-5.2",
+      ],
+    });
+  });
+
+  test("a model refusal filters the catalog for the caller's account", async () => {
+    const env = { ...PROD, PROVIDER_ACCOUNTS: "openrouter:owner@example.com" };
+    const body = await modelNotAllowedBody("chat", "unknown/model", "owner", env, async () => "owner@example.com");
+
+    expect(body.models).toEqual([
+      "anthropic/claude-sonnet-5",
+      "anthropic/claude-opus-4.8",
+      "anthropic/claude-haiku-4.5",
+      "z-ai/glm-5.2",
+    ]);
+  });
+
+  test("a model refusal falls back to nobody's catalog when account lookup fails", async () => {
+    const env = { ...PROD, PROVIDER_ACCOUNTS: "anthropic:owner@example.com" };
+    const body = await modelNotAllowedBody("daytona", "unknown/model", "owner", env, async () => {
+      throw new Error("database unavailable");
+    });
+
+    expect(body.models).toEqual([
+      "openai/gpt-5.6-sol",
+      "openai/gpt-5.6-luna",
+      "openai/gpt-5.6-terra",
+      "moonshotai/kimi-k3",
+      "deepseek/deepseek-v4-flash",
+      "google/gemini-3.7-flash",
+    ]);
+  });
+
+  test("a model refusal lists models for a non-user-facing engine", async () => {
+    const body = await modelNotAllowedBody("daytona", "unknown/model", null, PROD);
+
+    expect(body.models).toEqual([
+      "claude-opus-5",
+      "claude-sonnet-5",
+      "claude-fable-5",
+      "claude-haiku-4-5",
+      "openai/gpt-5.6-sol",
+      "openai/gpt-5.6-luna",
+      "openai/gpt-5.6-terra",
+      "moonshotai/kimi-k3",
+      "deepseek/deepseek-v4-flash",
+      "google/gemini-3.7-flash",
+    ]);
+  });
+
+  test("a model refusal lists models for an engine that is configured but not ready", async () => {
+    const env = { ...PROD, ENABLED_ENGINES: "claude" };
+    const body = await modelNotAllowedBody(
+      "claude",
+      "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      null,
+      env,
+    );
+
+    expect(body).toEqual({
+      error: "model_not_allowed",
+      engine: "claude",
+      model: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      message: "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx... is not offered for Claude Code. Pick one of the listed models.",
+      models: [
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-fable-5",
+        "claude-haiku-4-5",
+      ],
+    });
+  });
+
+  test("a model refusal does not direct the caller to an empty catalog", async () => {
+    const env = { ...PROD, PROVIDER_ACCOUNTS: "openrouter:owner@example.com" };
+    const body = await modelNotAllowedBody("chat", "unknown/model", "other", env, async () => "other@example.com");
+
+    expect(body).toEqual({
+      error: "model_not_allowed",
+      engine: "chat",
+      model: "unknown/model",
+      message: "unknown/model is not offered for Chat. No model is offered for Chat right now.",
+      models: [],
+    });
   });
 
   test("explicit model switches cannot bypass provider readiness", () => {
