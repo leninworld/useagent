@@ -42,7 +42,7 @@ env:
 
 jobs:
   compose-health:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
@@ -86,7 +86,7 @@ jobs:
 
   # ── Types across both apps and every discovered package ────────────────────
   typecheck:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -138,8 +138,8 @@ jobs:
 
   # ── Backend unit/integration tests against an isolated Postgres ──────────────
   backend-test:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 10
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     services:
       postgres:
         # Migrations create the vector extension, so plain postgres:16 cannot
@@ -197,7 +197,7 @@ jobs:
   # projection, nor the sandbox contract's import-boundary (it must stay a pure
   # leaf, importing no backend/frontend/provider code).
   package-test:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -259,7 +259,7 @@ jobs:
 
   # ── Frontend: chat logic tests + a real production build ─────────────────────
   frontend:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -299,7 +299,7 @@ jobs:
   # biome.jsonc is the guardrail for real defects (a11y, unused code, floating
   # promises). Errors fail this job; warnings are reported but do not gate.
   frontend-lint:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
