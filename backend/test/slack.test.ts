@@ -3954,7 +3954,7 @@ describe("slack inbound attachments", () => {
     const channel = `D${uid("dm")}`;
     const ts = `${uid("ts")}.1`;
     setUploadScannerForTest(async () => {
-      throw new UploadScanError("scanner unavailable");
+      throw new UploadScanError("scanner rejected upload");
     });
     try {
       await postSlack(
