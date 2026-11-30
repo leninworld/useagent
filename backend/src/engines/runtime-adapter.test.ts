@@ -1351,7 +1351,10 @@ describe("T3 run adapter gate", () => {
     const failedSandbox = ({
       process: { deleteSession: async () => { throw new Error("cleanup rejected"); } },
     }) as unknown as Parameters<typeof createRuntimeTerminalSessionCleanup>[0];
-    await createRuntimeTerminalSessionCleanup(failedSandbox, "failed-cleanup", { warn })();
+    await createRuntimeTerminalSessionCleanup(failedSandbox, "failed-cleanup", {
+      runId: "run-failed-cleanup",
+      warn,
+    })();
 
     const cleanupDeadline = new AbortController();
     const hungCleanupSandbox = ({
@@ -1361,14 +1364,28 @@ describe("T3 run adapter gate", () => {
       },
     }) as unknown as Parameters<typeof createRuntimeTerminalSessionCleanup>[0];
     await createRuntimeTerminalSessionCleanup(hungCleanupSandbox, "hung-cleanup", {
+      runId: "run-hung-cleanup",
       warn,
       deadlineSignal: cleanupDeadline.signal,
     })();
 
-    expect(warnings).toHaveLength(2);
-    expect(warnings.map((warning) => warning.context.error)).toEqual([
-      "cleanup rejected",
-      "cleanup deadline",
+    expect(warnings).toEqual([
+      {
+        message: "[runtime-terminal-drain] session cleanup failed",
+        context: {
+          sessionId: "failed-cleanup",
+          error: "cleanup rejected",
+          runId: "run-failed-cleanup",
+        },
+      },
+      {
+        message: "[runtime-terminal-drain] session cleanup failed",
+        context: {
+          sessionId: "hung-cleanup",
+          error: "cleanup deadline",
+          runId: "run-hung-cleanup",
+        },
+      },
     ]);
 
     const dedupedWarnings: typeof warnings = [];
@@ -1379,7 +1396,15 @@ describe("T3 run adapter gate", () => {
     );
     await Promise.all([dedupedCleanup(), dedupedCleanup()]);
     await dedupedCleanup();
-    expect(dedupedWarnings).toHaveLength(1);
+    expect(dedupedWarnings).toEqual([
+      {
+        message: "[runtime-terminal-drain] session cleanup failed",
+        context: {
+          sessionId: "deduped-cleanup",
+          error: "cleanup rejected",
+        },
+      },
+    ]);
   });
 
   test("uses monotonic published text when the terminal snapshot stays empty", async () => {

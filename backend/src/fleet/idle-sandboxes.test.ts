@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import "../index"; // side-effect: run committed migrations before DB assertions
 import { db } from "../db/client";
@@ -6,7 +6,7 @@ import { runs } from "../db/schema";
 import { threadSandboxWatched, watchThreadSandbox } from "../engines/sandbox-runtime";
 import { withThreadLifecycleLock } from "../runs/thread-lifecycle-lock";
 import { deleteExpiredSandboxes, pauseIdleSandboxes } from "./idle-sandboxes";
-import { idleRetainedSandboxes } from "./lease-repo";
+import { idleRetainedSandboxes, type ReclaimableRetainedSandbox } from "./lease-repo";
 
 const orgId = `org-idle-${crypto.randomUUID()}`;
 const originalDeleteMin = process.env.SANDBOX_AUTO_DELETE_MIN;
@@ -79,5 +79,63 @@ describe("idle thread sandboxes", () => {
       },
     });
     expect(released).toEqual([`${orgId}:${expired.runId}`]);
+  });
+});
+
+function candidate(name: string): ReclaimableRetainedSandbox {
+  return {
+    runId: `run-${name}`,
+    orgId: `org-${name}`,
+    threadId: `thread-${name}`,
+    sandboxId: `sandbox-${name}`,
+  };
+}
+
+describe("idle sandbox warning context", () => {
+  test("logs run and thread ids when pausing an idle sandbox fails", async () => {
+    const idle = candidate("pause");
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await pauseIdleSandboxes({
+        candidates: async () => [idle],
+        binding: async () => { throw new Error("pause rejected"); },
+        watched: () => false,
+        withLock: async () => { throw new Error("unexpected lock"); },
+      });
+
+      expect(warn).toHaveBeenCalledWith(
+        "[fleet] pausing idle sandbox sandbox-pause run run-pause thread thread-pause failed:",
+        "pause rejected",
+      );
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  test("logs run and thread ids for expired sandbox release failures", async () => {
+    const rejected = candidate("rejected");
+    const refused = candidate("refused");
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await deleteExpiredSandboxes({
+        candidates: async () => [rejected, refused],
+        release: async (_orgId, runId) => {
+          if (runId === "run-rejected") throw new Error("delete rejected");
+          return { ok: false, reason: "provider_error" } as const;
+        },
+      });
+
+      expect(warn.mock.calls).toEqual([
+        [
+          "[fleet] deleting expired sandbox sandbox-rejected run run-rejected thread thread-rejected failed:",
+          "delete rejected",
+        ],
+        [
+          "[fleet] expired sandbox sandbox-refused run run-refused thread thread-refused not deleted: provider_error",
+        ],
+      ]);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
