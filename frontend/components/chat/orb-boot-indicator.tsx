@@ -12,7 +12,7 @@ import { engineLabel, stalledStageElapsed, type EngineId, type RunStatus } from 
  * orb vocabulary as the live working pill; it clears the moment the first step
  * arrives and the Thinking disclosure takes over (a distinct role).
  *
- * State mapping: sandbox provisioning → "shaping";
+ * State mapping: computer setup → "shaping";
  * every other engine just spins its process up → "working".
  */
 export function OrbBootIndicator({
@@ -28,11 +28,11 @@ export function OrbBootIndicator({
     status === "queued"
       ? "Queued"
       : provisioning
-        ? "Provisioning sandbox"
-        : `Booting ${engineLabel(engine)}`;
+        ? "Starting a computer"
+        : `Getting ${engineLabel(engine)} ready`;
 
   // When this stage has not advanced for more than 2s during startup, tail the
-  // label with whole-second elapsed time ("Booting OpenCode 4s") so a stalled
+  // label with whole-second elapsed time ("Getting OpenCode ready 4s") so a stalled
   // boundary reads as honest progress, not an open-ended spinner. The elapsed
   // clock resets whenever the stage label changes. aria-label stays stable so a
   // screen reader is not re-announced every second.

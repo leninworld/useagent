@@ -179,6 +179,46 @@ describe("shared thread sandbox lease", () => {
     expect(events).toEqual(["resumed"]);
   });
 
+  test("a paused retained computer resumes without showing its id", async () => {
+    const steps: Array<{ kind: "task"; label: string; chip: string }> = [];
+    const sandbox = {
+      id: "internal-computer-id-1a2b3c4d",
+      state: "paused",
+      start: async () => {},
+    } as unknown as SandboxHandle;
+    const binding = {
+      kind: "cube",
+      provider: { get: async () => sandbox },
+    } as unknown as SandboxBinding;
+
+    await reviveRetainedSandbox(
+      {
+        threadId: "thread-resume-label",
+        orgId: "org",
+        emit: async (step: Parameters<EngineRunContext["emit"]>[0]) => {
+          if (step.kind !== "task" || step.chip == null) throw new Error("expected task step");
+          steps.push({ kind: step.kind, label: step.label, chip: step.chip });
+          return "step-resume";
+        },
+      } as unknown as EngineRunContext,
+      sandbox.id,
+      { chip: "runtime:codex" },
+      {
+        threadBinding: async () => binding,
+        sandboxBinding: async () => binding,
+        credentialsCurrent: async () => true,
+      },
+    );
+
+    expect(steps).toEqual([{
+      kind: "task",
+      label: "Waking up this task's computer…",
+      chip: "runtime:codex",
+    }]);
+    expect(steps[0]?.label).not.toContain(sandbox.id);
+    expect(steps[0]?.label).not.toContain(sandbox.id.slice(0, 8));
+  });
+
   test("preserves retained mappings for revoked credentials, auth failures, and unknown errors", async () => {
     for (const error of [
       new PersonalSandboxConnectionUnavailableError("the personal connection was revoked"),

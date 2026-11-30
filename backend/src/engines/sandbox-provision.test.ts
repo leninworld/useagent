@@ -109,7 +109,7 @@ describe("provisionSandbox", () => {
     });
     expect(provisioned.fromTemplate).toBe(true);
     expect(run.steps.map((step) => step.label)).toEqual([
-      "Activating sandbox image, this can take a few minutes…",
+      "Getting the computer ready, this can take a few minutes…",
     ]);
     expect(run.steps[0]?.chip).toBe("claude");
   });

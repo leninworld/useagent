@@ -2,6 +2,7 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
   runtimeRunSnapshot,
+  makeRuntimeAdapter,
   runtimeThreadHasAuthoritativeHistory,
   configuredRuntimeMode,
   createRuntimeTerminalSessionCleanup,
@@ -58,6 +59,34 @@ const noRead = async (): Promise<never> => { throw new Error("unexpected HTTP th
 const noGuard = () => async () => [] as string[];
 
 describe("T3 run adapter gate", () => {
+  test("emits the plain startup label and runtime chip before setup", async () => {
+    const priorGatewayUrl = process.env.PROVIDER_GATEWAY_PUBLIC_URL;
+    const priorGatewaySecret = process.env.PROVIDER_GATEWAY_SECRET;
+    const emitted: unknown[] = [];
+    const stopAfterStartup = new Error("stop after startup step");
+    process.env.PROVIDER_GATEWAY_PUBLIC_URL = "https://gateway.example.test";
+    process.env.PROVIDER_GATEWAY_SECRET = "provider-test-0123456789abcdef0123456789abcdef";
+    try {
+      const adapter = makeRuntimeAdapter("codex", {} as never);
+      await expect(adapter.run(turnContext("run-startup", {
+        emit: async (step) => {
+          emitted.push(step);
+          throw stopAfterStartup;
+        },
+      }))).rejects.toBe(stopAfterStartup);
+    } finally {
+      if (priorGatewayUrl === undefined) delete process.env.PROVIDER_GATEWAY_PUBLIC_URL;
+      else process.env.PROVIDER_GATEWAY_PUBLIC_URL = priorGatewayUrl;
+      if (priorGatewaySecret === undefined) delete process.env.PROVIDER_GATEWAY_SECRET;
+      else process.env.PROVIDER_GATEWAY_SECRET = priorGatewaySecret;
+    }
+    expect(emitted).toEqual([{
+      kind: "task",
+      label: "Getting tools ready…",
+      chip: "runtime:codex",
+    }]);
+  });
+
   test("uses a separate Cube candidate template during parity testing", () => {
     expect(
       runtimeRunSnapshot({
@@ -298,7 +327,6 @@ describe("T3 run adapter gate", () => {
   test("keeps desktop/noVNC readiness off the ordinary T3 turn critical path", () => {
     const source = readFileSync(new URL("./runtime-adapter.ts", import.meta.url), "utf8") +
       readFileSync(new URL("./runtime-turn-wait.ts", import.meta.url), "utf8");
-    expect(source).toContain("Preparing runtime and integrations");
     expect(source).toContain("Waiting for provider activity");
     expect(source).toContain("runtimeFirstActivityTimeoutMs()");
     expect(source).not.toContain("ensureSandboxDesktopView");

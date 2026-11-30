@@ -121,8 +121,10 @@ describe.each(FIXTURES)("trace grammar on a synthetic $engine wire fixture", (fi
       expect(/^[A-Z]/.test(label)).toBe(true);
     }
     // Boot plumbing never survives into settled history.
-    expect(text).not.toContain("Provisioning cloud sandbox");
-    expect(text).not.toContain("Preparing context");
+    if (fixture.engine !== "chat") {
+      expect(fixture.steps.some((step) => step.label.includes("Getting ready"))).toBe(true);
+    }
+    expect(text).not.toContain("Getting ready");
   });
 
   test("live: boot steps fold into one line and the header reads Thinking", () => {
@@ -130,7 +132,6 @@ describe.each(FIXTURES)("trace grammar on a synthetic $engine wire fixture", (fi
     const text = visibleText(html);
     expect(html.match(/data-testid="turn-trace"/g)).toHaveLength(1);
     expect(html).toContain(">Thinking<");
-    expect(text).not.toContain("Provisioning cloud sandbox");
     expect((html.match(/data-family="boot"/g) ?? []).length).toBeLessThanOrEqual(1);
     for (const leak of LEAKS) expect(text).not.toContain(leak);
   });

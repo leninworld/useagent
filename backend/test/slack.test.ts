@@ -1783,7 +1783,7 @@ describe("slack native stream and Block Kit fallback", () => {
     const search = (query: string, activityKind: string, output?: string) => ({
       source: "t3", activityKind, tool: "web_search", input: { query }, ...(output ? { output } : {}), error: false,
     });
-    await t.emit({ kind: "task", label: "Preparing context and runtime…", chip: "boot", code: { phase: "preparing" } });
+    await t.emit({ kind: "task", label: "Getting ready…", chip: "boot", code: { phase: "preparing" } });
     await t.emit({ kind: "task", label: "Waiting for provider activity…", chip: "runtime:claude", code: null });
     await t.emit({ kind: "command", label: "Update plan", chip: "plan", code: { source: "t3", activityKind: "turn.plan.updated", tool: "todowrite", input: { todos: [] } } });
     const first = await t.emit({ kind: "command", label: "Web search started", chip: "search", code: search("bun test timeout", "tool.started") });
@@ -1792,7 +1792,7 @@ describe("slack native stream and Block Kit fallback", () => {
     const live = await waitFor(async () => t.cards().find((c) => verbOf(c)) ?? null);
     expect(live).toMatchObject({ type: "task_card", task_id: "thread", title: "quiet steps", status: "in_progress" });
     expect(verbOf(live)).toBe("Searched the web");
-    expect(t.cards().some((c) => /Preparing|Waiting|plan|Context/.test(JSON.stringify(c)))).toBe(false);
+    expect(t.cards().some((c) => /Getting ready|Preparing|Waiting|plan|Context/.test(JSON.stringify(c)))).toBe(false);
 
     t.end();
     await finalizeRun(t.runId, "completed", "Use --timeout.", 1);

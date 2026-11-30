@@ -11,7 +11,7 @@ describe("stalledStageElapsed", () => {
   test("tails whole-second elapsed time once the stage stalls", () => {
     // Exactly at the threshold the affordance appears.
     expect(stalledStageElapsed(2000)).toBe("2s");
-    // Whole seconds only (no decimal), floored - "Booting OpenCode 4s".
+    // Whole seconds only (no decimal), floored - "Getting OpenCode ready 4s".
     expect(stalledStageElapsed(4200)).toBe("4s");
     expect(stalledStageElapsed(4999)).toBe("4s");
     expect(stalledStageElapsed(60000)).toBe("60s");
