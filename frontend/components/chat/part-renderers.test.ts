@@ -60,6 +60,19 @@ describe("deriveTrace — native error state", () => {
     expect(deriveTrace(step("command", "question", { tool: "question", input: {} })).verb).toBe("Question");
     expect(deriveTrace(step("file", "apply_patch", { tool: "apply_patch", input: { file_path: "a.ts" } })).verb).toBe("Edit");
   });
+
+  test("boot rows use a plain visible verb and keep the Thinking special case", () => {
+    expect(deriveTrace(step("task", "Getting Pi ready…", null, "pi"))).toMatchObject({
+      verb: "Starting",
+      target: "Getting Pi ready…",
+      glyph: "boot",
+    });
+    expect(deriveTrace(step("task", "Thinking…", null, "pi"))).toMatchObject({
+      verb: "Thinking",
+      target: "",
+      glyph: "reasoning",
+    });
+  });
 });
 
 describe("parseTodos", () => {

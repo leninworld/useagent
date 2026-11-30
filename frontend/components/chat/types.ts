@@ -580,7 +580,7 @@ export function deriveTrace(step: ApiStep): StepTrace {
     if (/^Thinking/.test(label)) {
       return { ...base, verb: "Thinking", target: "", glyph: "reasoning", accent: "boot" };
     }
-    return { ...base, verb: "Sandbox", target: label, glyph: "boot", accent: "boot" };
+    return { ...base, verb: "Starting", target: label, glyph: "boot", accent: "boot" };
   }
 
   // 3. Codex reasoning.

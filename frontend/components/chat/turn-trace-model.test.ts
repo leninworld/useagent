@@ -302,15 +302,15 @@ describe("trace rows", () => {
       },
     });
     const steps = [
-      boot(0, "Preparing context and runtime…", "boot"),
-      boot(1, "Provisioning cloud sandbox…", "codex"),
+      boot(0, "Getting ready…", "boot"),
+      boot(1, "Starting a computer for this task…", "codex"),
       boot(2, "Sandbox sandbox-demo-03 ready in 6s (4 CPU / 8 GiB)", "codex"),
       boot(3, "Preparing browser, tools, and integrations…", "codex"),
       boot(4, "Running Codex…", "codex"),
     ];
     const settled = stepRows(traceRowsFromWork([...steps, GIT_LOG], false));
     expect(settled.map((row) => [row.family, row.label, row.detail, row.status])).toEqual([
-      ["boot", "Sandbox ready in 6s", "4 CPU / 8 GiB", "done"],
+      ["boot", "Computer ready in 6s", "4 CPU / 8 GiB", "done"],
       ["shell", "Run", null, "done"],
     ]);
     // Still booting: the latest stage, running, without its trailing ellipsis.
@@ -318,7 +318,7 @@ describe("trace rows", () => {
     expect(booting).toHaveLength(1);
     expect(booting[0]).toMatchObject({
       family: "boot",
-      label: "Provisioning cloud sandbox",
+      label: "Starting a computer for this task",
       status: "running",
     });
   });
@@ -613,8 +613,8 @@ describe("turnNodesFromSteps (the lane without native frames)", () => {
     created_at: "2030-01-01T00:00:00Z",
   });
   const STEPS: ApiStep[] = [
-    step(0, "task", "Preparing context and runtime…", "boot", { phase: "preparing" }),
-    step(1, "task", "Provisioning cloud sandbox…", "claude"),
+    step(0, "task", "Getting ready…", "boot", { phase: "preparing" }),
+    step(1, "task", "Starting a computer for this task…", "claude"),
     step(2, "task", "Sandbox sandbox-demo-04 ready in 4s (4 CPU / 8 GiB)", "claude"),
     step(3, "command", "cat hello.txt", "bash", {
       tool: "bash",

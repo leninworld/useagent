@@ -107,7 +107,7 @@ export async function reviveRetainedSandbox(
   if (expected && sandbox.id !== expected.sandboxId) throw new ExpectedSandboxMismatchError();
   const state = (sandbox as { state?: string }).state;
   if (state === "stopped" || state === "paused" || state === "archived") {
-    await ctx.emit({ kind: "task", label: `Resuming thread sandbox ${sandbox.id.slice(0, 8)}…`, chip: options.chip });
+    await ctx.emit({ kind: "task", label: "Waking up this task's computer…", chip: options.chip });
     await sandbox.start();
     options.onResume?.();
   } else if (state !== "started") {
@@ -197,7 +197,7 @@ export async function acquireThreadSandbox(
   let reused = sandbox !== null;
 
   if (!sandbox) {
-    await ctx.emit({ kind: "task", label: "Provisioning cloud sandbox…", chip: options.chip });
+    await ctx.emit({ kind: "task", label: "Starting a computer for this task…", chip: options.chip });
     if (binding.kind === "cube" && binding.credential === "env" && options.warmPool !== false) {
       const endWarmPool = ctx.timing?.begin(RUN_TIMING_STAGES.sandboxWarmPool);
       try {

@@ -137,7 +137,7 @@ async function onRunSettled(runId: string, threadId: string): Promise<void> {
   );
 }
 
-/** Start a real engine turn at the trusted worker boundary, before context or runtime preparation adds silent time: a durable, live-published row. Returns the engine adapter's next step index. */
+/** Start a real engine turn at the trusted worker boundary, before preparation adds silent time: a durable, live-published row. Returns the engine adapter's next step index. */
 export async function beginEngineRun(
   runId: string,
   threadId: string,
@@ -152,7 +152,7 @@ export async function beginEngineRun(
     runId,
     idx: 0,
     kind: "task",
-    label: "Preparing context and runtime…",
+    label: "Getting ready…",
     chip: "boot",
     code: { phase: "preparing" },
   });

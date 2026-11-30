@@ -209,10 +209,10 @@ describe("summarizeToolStep", () => {
 
   test("narration-like rows keep the verb as the title and their text as the detail", () => {
     const boot = summarizeToolStep(
-      step({ kind: "task", chip: "codex", label: "Creating sandbox" }),
+      step({ kind: "task", chip: "codex", label: "Starting a computer for this task…" }),
     );
-    expect(boot.label).toBe("Sandbox");
-    expect(boot.detail).toBe("Creating sandbox");
+    expect(boot.label).toBe("Starting");
+    expect(boot.detail).toBe("Starting a computer for this task…");
   });
 
   test("overlong titles and details are clipped", () => {

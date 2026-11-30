@@ -243,9 +243,8 @@ function toolRow(
   };
 }
 
-/** Five lifecycle rows ("Preparing context", "Provisioning cloud sandbox",
- *  "Sandbox bx_x ready in 6s (4 CPU / 8 GiB)", ...) fold into ONE line: the
- *  ready line once the sandbox is up, else the latest stage while it boots. */
+/** Lifecycle rows fold into one line: the ready line once the computer is up,
+ *  else the latest stage while it starts. */
 function bootRow(
   nodes: readonly Extract<TimelineNode, { kind: "tool" }>[],
   running: boolean,
@@ -258,7 +257,7 @@ function bootRow(
     kind: "step",
     key: nodes[0]?.key ?? "boot",
     family: "boot",
-    label: ready ? `Sandbox ready in ${ready[1]}` : (labels.at(-1) ?? "Preparing"),
+    label: ready ? `Computer ready in ${ready[1]}` : (labels.at(-1) ?? "Getting ready"),
     chip: null,
     detail: ready?.[2] ?? null,
     durationMs: null,
