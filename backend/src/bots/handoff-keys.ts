@@ -8,6 +8,10 @@ import { CANCEL_KEY_PREFIX } from "../commands/cancel";
 const MENTION_PREFIX = "bot-handoff";
 const FOLLOWUP_PREFIX = "bot-handoff-followup";
 
+export function reservedIdempotencyKeyPrefixes(): readonly string[] {
+  return [`${MENTION_PREFIX}:`, `${FOLLOWUP_PREFIX}:`, CANCEL_KEY_PREFIX];
+}
+
 /** The key the @mention path hands a run's message off under: one per (run, bot). */
 export function mentionHandoffKey(parentRunId: string, botId: string): string {
   return `${MENTION_PREFIX}:${parentRunId}:${botId}`;
@@ -53,5 +57,5 @@ export function parseMentionFollowupKey(key: string): MentionFollowupKey | null 
 /** Browser idempotency keys may not claim the server's bot-handoff namespace. */
 /** Keys the plane writes itself (handoffs, stops) are refused at the public run door. */
 export function isReservedIdempotencyKey(key: string): boolean {
-  return key.startsWith(`${MENTION_PREFIX}:`) || key.startsWith(`${FOLLOWUP_PREFIX}:`) || key.startsWith(CANCEL_KEY_PREFIX);
+  return reservedIdempotencyKeyPrefixes().some((prefix) => key.startsWith(prefix));
 }

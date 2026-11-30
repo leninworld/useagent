@@ -1,4 +1,5 @@
 import type { Hono } from "hono";
+import { isReservedIdempotencyKey } from "../bots/handoff-keys";
 import { findCommandByKey } from "../commands/repo";
 import type { AppEnv } from "../http";
 import { UPLOAD_TTL_MS } from "../uploads/ingest";
@@ -6,6 +7,7 @@ import { copyRunUploadsForUser, listRunUploads } from "../uploads/repo";
 import { getCustomerRunForOrg, getLatestThreadRun } from "./repo";
 import type { RunCreateBody } from "./run-create-policy";
 import { handleRunCreate } from "./routes";
+import { idempotencyKeyRefusal } from "../util/idempotency-key";
 
 /** POST /:id/resend - send the thread's newest run, when it failed, again as a
  * new follow-up, with the same engine, model, reasoning level, memory scope,
@@ -27,7 +29,10 @@ export function registerRunResendRoute(routes: Hono<AppEnv>): void {
       return c.json({ error: "not_resendable", reason: "Commands can't be resent. Run the command again from the composer." }, 409);
     }
     const idempotencyKey = c.req.header("Idempotency-Key")?.trim();
-    if (!idempotencyKey) return c.json({ error: "idempotency_key_required" }, 400);
+    if (!idempotencyKey) return c.json(idempotencyKeyRefusal("idempotency_key_required"), 400);
+    if (isReservedIdempotencyKey(idempotencyKey)) {
+      return c.json(idempotencyKeyRefusal("reserved_idempotency_key"), 400);
+    }
     // A retried click replays the run it created, which is now newer than the
     // failed one; only a first attempt must target the thread's newest run.
     const earlier = await findCommandByKey(orgId, idempotencyKey);

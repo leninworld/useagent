@@ -32,9 +32,11 @@ import { strictOrgSecretRedactor } from "../secrets/store";
 import { listArtifactsForOrg } from "../artifacts/repo";
 import { SpendAllowanceExceededError } from "./spend";
 import { isUuid } from "../util/uuid";
+import { idempotencyKeyRefusal } from "../util/idempotency-key";
 
 const CONTINUE_REFERENCE_LIMIT = 4;
 const CONTINUE_RESULT_MAX_CHARS = 1_000;
+const MAX_IDEMPOTENCY_KEY_LENGTH = 240;
 const MAX_CURSOR_MICROSECONDS = 253_402_300_799_999_999n;
 
 const routes = new Hono<AppEnv>();
@@ -149,9 +151,11 @@ routes.post("/:parentThreadId/continue-native-child", async (c) => {
     : c.req.header("idempotency-key")?.trim() ?? "";
   if (
     !isUuid(executionId) ||
-    !title || title.length > 160 || !idempotencyKey || idempotencyKey.length > 240
+    !title || title.length > 160 || !idempotencyKey || idempotencyKey.length > MAX_IDEMPOTENCY_KEY_LENGTH
   ) return c.json({ error: "invalid_body" }, 400);
-  if (isReservedIdempotencyKey(idempotencyKey)) return c.json({ error: "reserved_idempotency_key" }, 400);
+  if (isReservedIdempotencyKey(idempotencyKey)) {
+    return c.json(idempotencyKeyRefusal("reserved_idempotency_key"), 400);
+  }
   const [source] = await db.select({ execution: agentExecutions, run: runs }).from(agentExecutions)
     .innerJoin(runs, eq(runs.id, agentExecutions.runId))
     .where(and(
@@ -263,8 +267,12 @@ routes.post("/:parentThreadId/continue-native-child", async (c) => {
 routes.post("/:threadId/messages", async (c) => {
   if (!productChildThreadsEnabled()) return c.json({ error: "not_found" }, 404);
   const idempotencyKey = c.req.header("idempotency-key")?.trim();
-  if (!idempotencyKey || idempotencyKey.length > 240) return c.json({ error: "invalid_idempotency_key" }, 400);
-  if (isReservedIdempotencyKey(idempotencyKey)) return c.json({ error: "reserved_idempotency_key" }, 400);
+  if (!idempotencyKey || idempotencyKey.length > MAX_IDEMPOTENCY_KEY_LENGTH) {
+    return c.json(idempotencyKeyRefusal("invalid_idempotency_key", { maxLength: MAX_IDEMPOTENCY_KEY_LENGTH }), 400);
+  }
+  if (isReservedIdempotencyKey(idempotencyKey)) {
+    return c.json(idempotencyKeyRefusal("reserved_idempotency_key"), 400);
+  }
   const raw = await c.req.text();
   if (Buffer.byteLength(raw, "utf8") > 128 * 1024) return c.json({ error: "request_too_large" }, 413);
   let body: unknown;

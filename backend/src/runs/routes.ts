@@ -9,6 +9,7 @@ import type { RunLocation } from "@useagent/agent-client/wire";
 import { PermissionModeUnsupportedError } from "../engines/permission-mode";
 import { acceptedRunHandoffs, runBotMentions } from "../bots/handoffs";
 import { isReservedIdempotencyKey } from "../bots/handoff-keys";
+import { idempotencyKeyRefusal } from "../util/idempotency-key";
 import { orgScope } from "../middleware/org";
 import {
   getRun,
@@ -283,7 +284,7 @@ export async function handleRunCreate(
 
   const idempotencyKey = c.req.header("Idempotency-Key")?.trim() || null;
   if (!options.origin && idempotencyKey && isReservedIdempotencyKey(idempotencyKey)) {
-    return c.json({ error: "reserved_idempotency_key" }, 400);
+    return c.json(idempotencyKeyRefusal("reserved_idempotency_key", { optional: true }), 400);
   }
   const intent: RunCommandIntent = {
     prompt: finalPrompt,
