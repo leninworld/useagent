@@ -1,10 +1,11 @@
 import { ENGINE_IDS, type EngineId } from "../db/schema";
-import { modelOfferedTo } from "../provider-gateway/provider-accounts";
+import { catalogAccount, modelOfferedTo, userEmail } from "../provider-gateway/provider-accounts";
 import {
   allowedModelsForEngine,
   defaultModelForEngine,
   isModelAllowedForEngine,
   isPersistedModelAllowedForEngine,
+  isReplyModelAllowedForEngine,
 } from "./model-policy";
 import { providerForEngine, type ProviderId } from "../provider-gateway/provider";
 import { engineAuthMode, engineUsesProviderGateway } from "./engine-auth-mode";
@@ -404,6 +405,56 @@ export function engineModelsForReadyEngines(
       .filter((model) => modelProviderReadyForEngine(engine, model, env) && modelOfferedTo(engine, model, account, env));
   }
   return models;
+}
+
+export function modelNotAllowedBody(
+  engine: EngineId,
+  model: string,
+  account: string | null,
+  env: Record<string, string | undefined> = process.env,
+  extraAcceptedModels: readonly string[] = [],
+) {
+  const models = [...new Set([
+    ...allowedModelsForEngine(engine, env),
+    ...extraAcceptedModels,
+  ])].filter((candidate) => modelOfferedTo(engine, candidate, account, env));
+  const modelCodePoints = Array.from(model);
+  const shownModel = modelCodePoints.length > 64 ? `${modelCodePoints.slice(0, 64).join("")}...` : model;
+  const engineLabel = (ENGINE_DISPLAY_NAMES as Partial<Record<EngineId, string>>)[engine] ?? engine;
+  const message = models.length > 0
+    ? `${shownModel} is not offered for ${engineLabel}. Pick one of the listed models.`
+    : `${shownModel} is not offered for ${engineLabel}. No model is offered for ${engineLabel} right now.`;
+  return { error: "model_not_allowed" as const, engine, model, message, models };
+}
+
+export async function modelRefusalFor(
+  engine: EngineId,
+  model: string,
+  userId: string | null | undefined,
+  env: Record<string, string | undefined> = process.env,
+  emailOf: (userId: string) => Promise<string | null> = userEmail,
+) {
+  const account = await catalogAccount(userId, env, emailOf);
+  if (isModelAllowedForEngine(engine, model, env) && modelOfferedTo(engine, model, account, env)) return null;
+  return modelNotAllowedBody(engine, model, account, env);
+}
+
+export async function replyModelRefusalFor(
+  engine: EngineId,
+  model: string,
+  parentModel: string | null,
+  userId: string | null | undefined,
+  env: Record<string, string | undefined> = process.env,
+  emailOf: (userId: string) => Promise<string | null> = userEmail,
+) {
+  const account = await catalogAccount(userId, env, emailOf);
+  const admitted = isReplyModelAllowedForEngine(engine, model, parentModel, env) &&
+    modelOfferedTo(engine, model, account, env);
+  if (admitted) return null;
+  const extras = parentModel && isReplyModelAllowedForEngine(engine, parentModel, parentModel, env)
+    ? [parentModel]
+    : [];
+  return modelNotAllowedBody(engine, model, account, env, extras);
 }
 
 export function engineModelsForConfiguredEngines(
