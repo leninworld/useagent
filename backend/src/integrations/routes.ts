@@ -4,14 +4,17 @@ import { resolveSession } from "../auth/session";
 import { env, sameSecret } from "../env";
 import type { AppEnv } from "../http";
 import { orgAdminScope, orgScope } from "../middleware/org";
-import { createIntegrationService, type IntegrationServiceDependencies } from "./service";
+import {
+  createIntegrationService,
+  IntegrationServiceError,
+  type IntegrationServiceDependencies,
+} from "./service";
 
-function errorStatus(message: string): 400 | 403 | 404 | 409 | 503 {
-  if (message.includes("admin route required")) return 403;
-  if (message.includes("not found")) return 404;
-  if (message.includes("unavailable")) return 503;
-  if (message.includes("not connectable") || message.includes("already consumed")) return 409;
-  return 400;
+export function integrationErrorResponse(c: Context<AppEnv>, error: unknown): Response {
+  if (error instanceof IntegrationServiceError) {
+    return c.json({ error: error.message, code: error.code }, error.status);
+  }
+  return c.json({ error: (error as Error).message }, 400);
 }
 
 /** The browser that starts a connect flow holds its state, so a consent link
@@ -100,8 +103,7 @@ export function createIntegrationRoutes(deps?: IntegrationServiceDependencies): 
       rememberConnectState(c, result);
       return c.json(result);
     } catch (error) {
-      const message = (error as Error).message;
-      return c.json({ error: message }, errorStatus(message));
+      return integrationErrorResponse(c, error);
     }
   });
 
@@ -125,8 +127,7 @@ export function createIntegrationRoutes(deps?: IntegrationServiceDependencies): 
       rememberConnectState(c, result);
       return c.json(result);
     } catch (error) {
-      const message = (error as Error).message;
-      return c.json({ error: message }, errorStatus(message));
+      return integrationErrorResponse(c, error);
     }
   });
 
@@ -160,8 +161,7 @@ export function createIntegrationRoutes(deps?: IntegrationServiceDependencies): 
       });
       return c.json({ connection });
     } catch (error) {
-      const message = (error as Error).message;
-      return c.json({ error: message }, errorStatus(message));
+      return integrationErrorResponse(c, error);
     }
   });
 
@@ -179,8 +179,7 @@ export function createIntegrationRoutes(deps?: IntegrationServiceDependencies): 
       });
       return c.json({ connection });
     } catch (error) {
-      const message = (error as Error).message;
-      return c.json({ error: message }, errorStatus(message));
+      return integrationErrorResponse(c, error);
     }
   });
 
@@ -199,8 +198,7 @@ export function createIntegrationRoutes(deps?: IntegrationServiceDependencies): 
       });
       return c.json({ connection });
     } catch (error) {
-      const message = (error as Error).message;
-      return c.json({ error: message }, errorStatus(message));
+      return integrationErrorResponse(c, error);
     }
   });
 
