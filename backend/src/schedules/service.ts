@@ -11,8 +11,11 @@ import {
 import { unknownRepos } from "../github/repos";
 import {
   engineModelReadyForDispatch,
+  engineReadyForDispatch,
   engineResolutionErrorBody,
   modelRefusalFor,
+  modelProviderReadyForEngine,
+  modelProviderReadinessErrorBody,
   resolveAcceptedEngine,
   USER_FACING_ENGINES,
 } from "../runs/engine-readiness";
@@ -229,9 +232,26 @@ async function assertModelAllowed(engine: EngineId, model: string, userId: strin
   if (refusal) throw new ScheduleServiceError(400, refusal);
 }
 
-function assertDispatchReady(engine: EngineId, model: string): void {
-  if (!engineModelReadyForDispatch(engine, model)) {
-    throw new ScheduleServiceError(403, { error: "engine_model_not_ready", engine, model });
+export function assertDispatchReady(
+  engine: EngineId,
+  model: string,
+  env: Record<string, string | undefined> = process.env,
+): void {
+  if (!engineReadyForDispatch(engine, env)) {
+    const resolved = resolveAcceptedEngine(engine, env);
+    if (!resolved.ok) {
+      throw new ScheduleServiceError(resolved.status, engineResolutionErrorBody(resolved));
+    }
+  } else if (!modelProviderReadyForEngine(engine, model, env)) {
+    throw new ScheduleServiceError(403, modelProviderReadinessErrorBody(engine, model, env));
+  }
+  if (!engineModelReadyForDispatch(engine, model, env)) {
+    throw new ScheduleServiceError(403, {
+      error: "engine_model_not_ready",
+      engine,
+      model,
+      message: "Pick another engine or model for this automation, or check Settings, then enable it again.",
+    });
   }
 }
 
