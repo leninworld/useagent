@@ -1,7 +1,7 @@
 import { withoutSandboxVendor } from "./sandboxes/provider";
 import { markRunStarted, RunStoppedBeforeStartError } from "./runs/run-state";
 import { join } from "node:path";
-import { getRun, getThreadProviderSessionState, insertStep, updateStepCode } from "./runs/repo";
+import { getRun, getThreadProviderSessionState, insertStep, runExists, updateStepCode } from "./runs/repo";
 import { markRunPromptDelivered } from "./runs/thread-history";
 import type { ProviderSessionBinding } from "@useagent/agent-harness/canonical";
 import type { ExpectedSandboxBinding } from "./sandboxes/expected-binding";
@@ -10,7 +10,7 @@ import { resolveProviderRegistration, runProviderTurn } from "./engines";
 import { dispatchReadyForUser } from "./engines/sandbox-login";
 import type { EmitStep, EngineRunContext, PendingTurnContext, RunInputFile } from "./engines/types";
 import type { PreambleHashes } from "./engines/turn-prompt";
-import { classifyTurnFailure } from "./engines/turn-failure-classification";
+import { classifyTurnFailure, turnFailureLogMessage } from "./engines/turn-failure-classification";
 import { compactWaitTimeoutSummary } from "./engines/runtime-compact-contract";
 import { resolveScopedMemory } from "./memory/scope";
 import { isInternalRunOrigin } from "./runs/origin";
@@ -41,7 +41,6 @@ import { readTurnTimeLimits, turnTimeoutText } from "./runs/turn-time-limits";
 import { runMock } from "./worker-mock.js";
 import { bus, channel, RUN_SPAWNED, type BusEvent } from "./worker-events.js";
 import { strictOrgSecretRedactor } from "./secrets/store";
-import { errorMessage } from "./util/error-message";
 import { ensureRunWorkdir } from "./run-workdir";
 import { createProviderSessionSaver } from "./worker-provider-session";
 import { gatherTurnContext, TurnContextError } from "./worker-turn-context";
@@ -158,6 +157,28 @@ export async function beginEngineRun(
   });
   bus.emit(channel(runId), { type: "step", step } satisfies BusEvent);
   return 1;
+}
+
+export function createStepEmitter(
+  runId: string,
+  firstIdx: number,
+): (step: EmitStep) => Promise<string | undefined> {
+  let idx = firstIdx;
+  return async (step: EmitStep): Promise<string | undefined> => {
+    // Bail if the run vanished (e.g. deleted), which keeps the foreign key sane.
+    if (!(await runExists(runId))) return undefined;
+    const persisted = await insertStep({
+      runId,
+      idx,
+      kind: step.kind,
+      label: step.label,
+      chip: step.chip ?? null,
+      code: step.code_json ?? null,
+    });
+    idx += 1;
+    bus.emit(channel(runId), { type: "step", step: persisted } satisfies BusEvent);
+    return persisted.id;
+  };
 }
 
 async function runWorker(runId: string): Promise<void> {
@@ -534,25 +555,9 @@ async function runEngine(
     throw error;
   }
 
-  let idx = firstEngineStep;
   let summary: string | null = null;
   let summaryDuration: number | null = null;
-
-  const emit = async (step: EmitStep): Promise<string | undefined> => {
-    // Bail if the run vanished (e.g. deleted) — defensive, keeps FK sane.
-    if (!(await getRun(runId))) return undefined;
-    const persisted = await insertStep({
-      runId,
-      idx,
-      kind: step.kind,
-      label: step.label,
-      chip: step.chip ?? null,
-      code: step.code_json ?? null,
-    });
-    idx += 1;
-    bus.emit(channel(runId), { type: "step", step: persisted } satisfies BusEvent);
-    return persisted.id;
-  };
+  const emit = createStepEmitter(runId, firstEngineStep);
 
   // Perf Phase 0: stage timer for the adapter's startup phases. Same durable
   // lane as the worker spans (absolute epoch ms keeps the instances coherent).
@@ -655,7 +660,7 @@ async function runEngine(
     if (!cancelled && !compactTermination) {
       console.error(
         `[worker] engine ${engineId} run ${runId} failed:`,
-        redactFailureText(errorMessage(err)),
+        redactFailureText(turnFailureLogMessage(err)),
       );
     }
     const timeout = turnTimeoutText(timedOutAfter());
