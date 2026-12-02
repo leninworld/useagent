@@ -209,6 +209,24 @@ describe("skills CRUD + run", () => {
     const full = await json<any>(`/api/skills/${id}`);
     expect(full.status).toBe(200);
     expect(full.body.sections.overview).toEqual(["a step"]);
+    const { sections: _sections, ...withoutSections } = full.body;
+    expect(slim).toEqual(withoutSections);
+    expect(Object.keys(slim)).toEqual([
+      "id",
+      "org_id",
+      "name",
+      "kind",
+      "description",
+      "tags",
+      "current_version",
+      "source_repo",
+      "source_path",
+      "source_sha",
+      "usage_count",
+      "last_run_at",
+      "created_at",
+      "updated_at",
+    ]);
 
     const missing = await json<any>(`/api/skills/${crypto.randomUUID()}`);
     expect(missing.status).toBe(404);
