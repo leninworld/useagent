@@ -2,9 +2,82 @@ import { describe, expect, test } from "bun:test";
 import {
   classifyTurnFailure,
   isTransientStreamDrop,
+  turnFailureLogMessage,
 } from "./turn-failure-classification";
+import { SandboxUnresponsiveError } from "@useagent/sandbox-contract";
 
 describe("turn failure classification", () => {
+  test("gives an unresponsive sandbox one plain message and keeps the cause for logs", () => {
+    const error = new SandboxUnresponsiveError(
+      "process.execute",
+      new Error("sandbox.exec did not answer within 605000 ms"),
+    );
+
+    expect(classifyTurnFailure(error)).toEqual({
+      kind: "transient",
+      resumable: true,
+      label: "Computer stopped responding",
+      summary: "This task's computer stopped responding. Send your message again.",
+    });
+    expect(turnFailureLogMessage(error)).toBe(
+      "The sandbox stopped responding (process.execute): sandbox.exec did not answer within 605000 ms",
+    );
+  });
+
+  test("classifies through a wrapper and logs the innermost sandbox failure", () => {
+    const wrapped = new Error("outer failure", {
+      cause: new SandboxUnresponsiveError("file.download", new Error("socket dropped")),
+    });
+
+    expect(classifyTurnFailure(wrapped)).toEqual({
+      kind: "transient",
+      resumable: true,
+      label: "Computer stopped responding",
+      summary: "This task's computer stopped responding. Send your message again.",
+    });
+    expect(turnFailureLogMessage(wrapped)).toBe(
+      "The sandbox stopped responding (file.download): socket dropped",
+    );
+  });
+
+  test("does not classify a wrapper with an unrelated cause", () => {
+    const wrapped = new Error("outer failure", { cause: new Error("disk failed") });
+
+    expect(classifyTurnFailure(wrapped).summary).toBe("error: outer failure");
+    expect(turnFailureLogMessage(wrapped)).toBe("outer failure");
+  });
+
+  test("bounds cause traversal and guards cycles", () => {
+    const cycle = new Error("cycle");
+    let causeReads = 0;
+    Object.defineProperty(cycle, "cause", {
+      get() {
+        causeReads += 1;
+        if (causeReads > 1) throw new Error("cycle revisited");
+        return cycle;
+      },
+    });
+    const tooDeep = new Error("one", {
+      cause: new Error("two", {
+        cause: new Error("three", {
+          cause: new Error("four", {
+            cause: new Error("five", {
+              cause: new SandboxUnresponsiveError("process.execute", new Error("too deep")),
+            }),
+          }),
+        }),
+      }),
+    });
+
+    expect(classifyTurnFailure(cycle).summary).toBe("error: cycle");
+    expect(causeReads).toBe(1);
+    expect(classifyTurnFailure(tooDeep).summary).toBe("error: one");
+  });
+
+  test("stringifies non-Error log values", () => {
+    expect(turnFailureLogMessage(undefined)).toBe("undefined");
+  });
+
   test("classifies a dropped provider stream as transient and resumable", () => {
     const failure = classifyTurnFailure(
       new Error("The provider stream closed before the turn settled"),
