@@ -21,6 +21,76 @@ import {
 import { forgetLiveThreadSandbox, rememberLiveThreadSandbox } from "./sandbox-runtime";
 
 describe("shared thread sandbox lease", () => {
+  test("uses plain startup labels without exposing a retained sandbox id", async () => {
+    const steps: unknown[] = [];
+    const retained = {
+      id: "1a2b3c4d-internal-sandbox",
+      state: "paused",
+      start: async () => {},
+    } as unknown as SandboxHandle;
+    const binding = {
+      kind: "cube",
+      provider: { get: async () => retained },
+    } as unknown as SandboxBinding;
+    await reviveRetainedSandbox(
+      {
+        threadId: "thread-retained",
+        orgId: "org",
+        emit: async (step: unknown) => { steps.push(step); return undefined; },
+      } as unknown as EngineRunContext,
+      retained.id,
+      { chip: "runtime:codex" },
+      {
+        threadBinding: async () => binding,
+        sandboxBinding: async () => binding,
+        credentialsCurrent: async () => true,
+      },
+    );
+    expect(steps).toEqual([{
+      kind: "task",
+      label: "Waking up this task's computer…",
+      chip: "runtime:codex",
+    }]);
+    expect(JSON.stringify(steps)).not.toContain("1a2b3c4d");
+
+    steps.length = 0;
+    const fresh = {
+      id: "fresh-computer",
+      state: "started",
+      cpu: 64,
+      memory: 256,
+      delete: async () => {},
+    } as unknown as SandboxHandle;
+    const freshBinding = {
+      kind: "local",
+      credential: "user",
+      snapshot: null,
+      userId: "owner",
+      logins: [],
+      provider: { create: async () => fresh },
+    } as unknown as SandboxBinding;
+    await acquireThreadSandbox(
+      {
+        runId: "run-fresh",
+        threadId: null,
+        orgId: "org",
+        emit: async (step: unknown) => { steps.push(step); return undefined; },
+      } as unknown as EngineRunContext,
+      { snapshot: "unused", chip: "runtime:opencode", warmPool: false },
+      {
+        retained: async () => null,
+        bindingForThread: async () => freshBinding,
+        bindingForRun: async () => freshBinding,
+        persist: async () => {},
+      },
+    );
+    expect(steps).toEqual([{
+      kind: "task",
+      label: "Starting a computer for this task…",
+      chip: "runtime:opencode",
+    }]);
+  });
+
   test("a collaborator's reply on a thread placed on a machine reuses the retained sandbox without being asked for a machine of their own", async () => {
     const retainedSandbox = { id: "local:rn_a:c1", state: "started", cpu: 64, memory: 256, labels: {} } as unknown as SandboxHandle;
     const machine: SandboxBinding = { kind: "local", provider: {} as SandboxBinding["provider"], snapshot: null, credential: "user", userId: "owner", logins: [] };

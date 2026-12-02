@@ -45,7 +45,7 @@ export async function provisionSandbox(input: SandboxProvisionInput): Promise<Pr
   if (binding.provider.ensureTemplate) {
     const status = await binding.provider.ensureTemplate(snapshot, {
       onActivating: async () => {
-        await ctx.emit({ kind: "task", label: "Activating sandbox image, this can take a few minutes…", chip });
+        await ctx.emit({ kind: "task", label: "Getting the computer ready, this can take a few minutes…", chip });
       },
     });
     if (status.state === "absent") {
