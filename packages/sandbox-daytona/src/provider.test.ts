@@ -397,22 +397,18 @@ describe("Daytona sandbox operation failures", () => {
     }
   });
 
-  test("maps a PTY creation connection drop", async () => {
-    const cause = new DaytonaConnectionError("websocket creation failed");
+  test("passes a PTY creation refusal through unchanged", async () => {
+    const cause = new DaytonaConnectionError("PTY session not found");
     const raw = fakeSandbox();
     raw.process.createPty = async () => { throw cause; };
     const handle = await daytonaSandboxProvider(config, fakeClient([raw])).get(raw.id);
 
-    const error = await handle.process.createPty({
+    await expect(handle.process.createPty({
       id: "pty-1",
       cols: 80,
       rows: 24,
       onData: () => {},
-    }).catch((caught: unknown) => caught);
-
-    expect(error).toBeInstanceOf(SandboxUnresponsiveError);
-    expect((error as SandboxUnresponsiveError).operation).toBe("process.pty.create");
-    expect((error as Error).cause).toBe(cause);
+    })).rejects.toBe(cause);
   });
 
   test("maps an SDK file connection drop to the neutral unresponsive error", async () => {
@@ -426,6 +422,19 @@ describe("Daytona sandbox operation failures", () => {
     expect(error).toBeInstanceOf(SandboxUnresponsiveError);
     expect((error as SandboxUnresponsiveError).operation).toBe("file.download");
     expect((error as Error).cause).toBe(cause);
+  });
+
+  test("passes SDK file transfer deadlines through unchanged", async () => {
+    const downloadCause = new DaytonaConnectionTimeoutError("download request timed out");
+    const uploadCause = new DaytonaConnectionTimeoutError("upload request timed out");
+    const raw = fakeSandbox();
+    raw.fs.downloadFile = async () => { throw downloadCause; };
+    raw.fs.uploadFile = async () => { throw uploadCause; };
+    const handle = await daytonaSandboxProvider(config, fakeClient([raw])).get(raw.id);
+
+    await expect(handle.fs.downloadFile("/work/file")).rejects.toBe(downloadCause);
+    await expect(handle.fs.uploadFile(Buffer.from("data"), "/work/file", 60))
+      .rejects.toBe(uploadCause);
   });
 
   test("passes a non-timeout SDK error through unchanged", async () => {

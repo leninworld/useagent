@@ -31,4 +31,15 @@ describe("SandboxUnresponsiveError", () => {
     expect(isSandboxUnresponsiveError({ name: "SandboxUnresponsiveError" })).toBe(false);
     expect(isSandboxUnresponsiveError(new Error("other"))).toBe(false);
   });
+
+  test("returns false when reading the error name throws", () => {
+    const error = new Error("hostile error");
+    Object.defineProperty(error, "name", {
+      get() {
+        throw new Error("name unavailable");
+      },
+    });
+
+    expect(isSandboxUnresponsiveError(error)).toBe(false);
+  });
 });

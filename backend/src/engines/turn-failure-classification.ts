@@ -60,8 +60,13 @@ function causeChain(error: unknown): unknown[] {
     chain.push(current);
     if (typeof current !== "object" || current === null || seen.has(current)) break;
     seen.add(current);
-    if (!("cause" in current)) break;
-    const cause = (current as { cause?: unknown }).cause;
+    let cause: unknown;
+    try {
+      if (!("cause" in current)) break;
+      cause = (current as { cause?: unknown }).cause;
+    } catch {
+      break;
+    }
     if (cause === undefined) break;
     current = cause;
   }

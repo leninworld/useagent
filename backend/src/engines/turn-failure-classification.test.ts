@@ -47,6 +47,23 @@ describe("turn failure classification", () => {
     expect(turnFailureLogMessage(wrapped)).toBe("outer failure");
   });
 
+  test("stops safely when reading cause throws", () => {
+    const error = new Error("outer failure");
+    Object.defineProperty(error, "cause", {
+      get() {
+        throw new Error("cause unavailable");
+      },
+    });
+
+    expect(classifyTurnFailure(error)).toEqual({
+      kind: "provider",
+      resumable: false,
+      label: "Engine error",
+      summary: "error: outer failure",
+    });
+    expect(turnFailureLogMessage(error)).toBe("outer failure");
+  });
+
   test("bounds cause traversal and guards cycles", () => {
     const cycle = new Error("cycle");
     let causeReads = 0;

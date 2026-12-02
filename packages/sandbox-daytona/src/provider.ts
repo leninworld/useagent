@@ -163,7 +163,7 @@ class DaytonaProcess implements SandboxProcess {
     const result = await sandboxOperation(
       "process.execute",
       () => this.source.executeCommand(command, cwd, env, timeoutSeconds),
-      // The SDK client deadline and a slow command share this error, so command calls cannot map it.
+      // The SDK uses this timeout for caller deadlines on commands and file transfers.
       false,
     );
     return { result: result.result, exitCode: result.exitCode };
@@ -208,7 +208,7 @@ class DaytonaProcess implements SandboxProcess {
     const result = await sandboxOperation(
       "process.session.execute",
       () => this.source.executeSessionCommand(sessionId, request, timeoutSeconds),
-      // The SDK client deadline and a slow command share this error, so command calls cannot map it.
+      // The SDK uses this timeout for caller deadlines on commands and file transfers.
       false,
     );
     return {
@@ -276,8 +276,7 @@ class DaytonaProcess implements SandboxProcess {
     envs?: Record<string, string>;
     onData: (data: Uint8Array) => void | Promise<void>;
   }): Promise<SandboxPtyHandle> {
-    const pty = await sandboxOperation("process.pty.create", () =>
-      this.source.createPty(options));
+    const pty = await this.source.createPty(options);
     let terminationPromise: Promise<{ exitCode?: number; error?: string }> | undefined;
     let terminationMonitor: ReturnType<typeof setInterval> | undefined;
     let terminationSettled = false;
@@ -380,13 +379,19 @@ class DaytonaFileSystem implements SandboxFileSystem {
   }
 
   async downloadFile(path: string): Promise<Buffer> {
-    return Buffer.from(await sandboxOperation("file.download", () =>
-      this.source.downloadFile(path)));
+    return Buffer.from(await sandboxOperation(
+      "file.download",
+      () => this.source.downloadFile(path),
+      false,
+    ));
   }
 
   async uploadFile(file: Buffer, remotePath: string, timeout?: number): Promise<void> {
-    await sandboxOperation("file.upload", () =>
-      this.source.uploadFile(file, remotePath, timeout));
+    await sandboxOperation(
+      "file.upload",
+      () => this.source.uploadFile(file, remotePath, timeout),
+      false,
+    );
   }
 }
 

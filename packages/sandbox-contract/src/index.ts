@@ -41,7 +41,11 @@ export class SandboxUnresponsiveError extends Error {
 
 /** Name-based because file: package copies can give the same error more than one prototype. */
 export function isSandboxUnresponsiveError(error: unknown): error is SandboxUnresponsiveError {
-  return error instanceof Error && error.name === "SandboxUnresponsiveError";
+  try {
+    return error instanceof Error && error.name === "SandboxUnresponsiveError";
+  } catch {
+    return false;
+  }
 }
 
 export interface SandboxExecuteResult {
