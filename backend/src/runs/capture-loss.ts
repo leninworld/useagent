@@ -1,5 +1,8 @@
 import { sql, type SQL } from "drizzle-orm";
 import { db } from "../db/client";
+import { backoffDelayMs } from "../db/outbox-policy";
+import { createSecretRedactor } from "../secrets/redact";
+import { errorMessage } from "../util/error-message";
 import { publishCanonicalizationComplete } from "./canonical-events";
 
 // ---------------------------------------------------------------------------
@@ -25,9 +28,12 @@ import { publishCanonicalizationComplete } from "./canonical-events";
 // closing it needs a durable per-run capture-open marker, a separate change.
 // ---------------------------------------------------------------------------
 
-/** Delay before an unflushed loss or an unsent announcement is retried. */
+/** Initial and maximum delay before an unflushed loss or unsent announcement is retried. */
 const DEFAULT_RETRY_MS = 5_000;
-let retryMs = DEFAULT_RETRY_MS;
+const DEFAULT_RETRY_CAP_MS = 60_000;
+let retryBaseMs = DEFAULT_RETRY_MS;
+let retryCapMs = DEFAULT_RETRY_CAP_MS;
+const logRedactor = createSecretRedactor([]);
 /** Passes one announcement attempt makes before handing a still-moving obligation to a
  *  fresh attempt, so a steady stream of losses cannot starve the caller that awaits it. */
 const MAX_ANNOUNCEMENT_PASSES = 3;
@@ -49,6 +55,7 @@ interface CaptureLossEntry {
   readonly pending: Map<string, LostFrame>;
   flushing: Promise<void> | null;
   retryTimer: ReturnType<typeof setTimeout> | null;
+  consecutiveFailures: number;
 }
 
 const captureLosses = new Map<string, CaptureLossEntry>();
@@ -64,6 +71,14 @@ const announcementGeneration = new Map<string, number>();
 /** One announcement in flight per run; overlapping callers share it. */
 const announcing = new Map<string, Promise<void>>();
 const announceRetryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const announceRetryDelays = new Map<string, number>();
+const announceRetryFailures = new Map<string, number>();
+
+function warnRetry(kind: "flush" | "seal announcement", runId: string, pending: number, error: unknown): void {
+  console.warn(
+    `[capture-loss] ${kind} failed for run ${runId}; ${pending} frame(s) still waiting: ${logRedactor.text(errorMessage(error))}`,
+  );
+}
 
 export interface CaptureLoss {
   readonly lostFrames: number;
@@ -83,7 +98,13 @@ export function noteCaptureLoss(
 ): void {
   let entry = captureLosses.get(input.runId);
   if (!entry) {
-    entry = { threadId: input.threadId, pending: new Map(), flushing: null, retryTimer: null };
+    entry = {
+      threadId: input.threadId,
+      pending: new Map(),
+      flushing: null,
+      retryTimer: null,
+      consecutiveFailures: 0,
+    };
     captureLosses.set(input.runId, entry);
   }
   entry.pending.set(input.id, { eventId: input.id, eventType: input.eventType, error });
@@ -103,6 +124,10 @@ export function noteCaptureLoss(
  *  seal is announced; an announcement failure is retried on its own and never fails the
  *  flush. With nothing pending, a call only retries an unsent announcement. */
 export function flushCaptureLoss(runId: string): Promise<void> {
+  return flushCaptureLossAttempt(runId, false);
+}
+
+function flushCaptureLossAttempt(runId: string, force: boolean): Promise<void> {
   const entry = captureLosses.get(runId);
   if (!entry || entry.pending.size === 0) {
     // Same contract as the ledger path: an announcement failure retries on its own.
@@ -110,6 +135,7 @@ export function flushCaptureLoss(runId: string): Promise<void> {
   }
   if (entry.flushing) return entry.flushing;
   if (entry.retryTimer) {
+    if (!force) return Promise.resolve();
     clearTimeout(entry.retryTimer);
     entry.retryTimer = null;
   }
@@ -132,12 +158,18 @@ export function flushCaptureLoss(runId: string): Promise<void> {
             where run_id = ${runId} and state = 'complete'`);
         });
         if (consumeSimulatedFailure(lostAcknowledgementsForTest, runId)) throw new Error("simulated lost acknowledgement");
+        entry.consecutiveFailures = 0;
       } finally {
         // Committed, or possibly committed: the seal may be degraded now, so the
         // announcement is owed whatever happens to the rest of the flush.
         oweAnnouncement(runId);
       }
       for (const f of batch) entry.pending.delete(f.eventId);
+      const afterCommit = flushBatchCommittedHooksForTest.get(runId);
+      if (afterCommit) {
+        flushBatchCommittedHooksForTest.delete(runId);
+        afterCommit();
+      }
     }
     captureLosses.delete(runId);
     // The rows are down: the flush has done its job. The announcement has its own retry,
@@ -146,12 +178,18 @@ export function flushCaptureLoss(runId: string): Promise<void> {
   })()
     .catch((err) => {
       if (entry.pending.size > 0) {
+        const delay = backoffDelayMs(
+          { baseMs: retryBaseMs, maxMs: retryCapMs },
+          entry.consecutiveFailures,
+        );
+        entry.consecutiveFailures++;
         entry.retryTimer = setTimeout(() => {
           entry.retryTimer = null;
           void flushCaptureLoss(runId).catch(() => {});
-        }, retryMs);
+        }, delay);
         entry.retryTimer.unref?.();
       }
+      warnRetry("flush", runId, entry.pending.size, err);
       // The failed batch must not hold back an announcement an earlier batch already owes.
       if (pendingAnnouncements.has(runId)) void announceDegradedSeal(runId).catch(() => {});
       throw err;
@@ -166,7 +204,9 @@ export function flushCaptureLoss(runId: string): Promise<void> {
 /** Lost frames known for the run: the union of the durable rows and what is still only
  *  pending in memory (a frame can be in both after a lost acknowledgement; it counts once). */
 export async function captureLossForRun(runId: string): Promise<CaptureLoss | null> {
-  await flushCaptureLoss(runId).catch(() => {});
+  // Sealing needs one final ledger attempt before it decides whether the run is degraded,
+  // so this path deliberately does not wait for an already armed background retry timer.
+  await flushCaptureLossAttempt(runId, true).catch(() => {});
   const rows = (await db.execute(sql`
     select event_id, error from run_capture_loss where run_id = ${runId} order by at desc`)) as unknown as Array<{
     event_id: string; error: string | null;
@@ -193,11 +233,7 @@ function oweAnnouncement(runId: string): void {
 function announceDegradedSeal(runId: string): Promise<void> {
   const inFlight = announcing.get(runId);
   if (inFlight) return inFlight;
-  const timer = announceRetryTimers.get(runId);
-  if (timer) {
-    clearTimeout(timer);
-    announceRetryTimers.delete(runId);
-  }
+  if (announceRetryTimers.has(runId)) return Promise.resolve();
   const attempt = (async () => {
     for (let pass = 0; ; pass++) {
       // The obligation this pass answers. A newer one arriving during the pass (a flush
@@ -233,9 +269,13 @@ function announceDegradedSeal(runId: string): Promise<void> {
       if ((announcementGeneration.get(runId) ?? 0) === generation) {
         pendingAnnouncements.delete(runId);
         if (!captureLosses.has(runId)) announcementGeneration.delete(runId);
+        announceRetryDelays.delete(runId);
+        announceRetryFailures.delete(runId);
         announcing.delete(runId);
         return;
       }
+      announceRetryDelays.delete(runId);
+      announceRetryFailures.delete(runId);
       if (pass + 1 >= MAX_ANNOUNCEMENT_PASSES) {
         // Still moving: release this caller and let a fresh attempt take what is left.
         announcing.delete(runId);
@@ -246,12 +286,17 @@ function announceDegradedSeal(runId: string): Promise<void> {
   })()
     .catch((err) => {
       if (announcing.get(runId) === attempt) announcing.delete(runId);
+      const failures = announceRetryFailures.get(runId) ?? 0;
+      const delay = backoffDelayMs({ baseMs: retryBaseMs, maxMs: retryCapMs }, failures);
+      announceRetryFailures.set(runId, failures + 1);
+      announceRetryDelays.set(runId, delay);
       const retry = setTimeout(() => {
         announceRetryTimers.delete(runId);
         void announceDegradedSeal(runId).catch(() => {});
-      }, retryMs);
+      }, delay);
       retry.unref?.();
       announceRetryTimers.set(runId, retry);
+      warnRetry("seal announcement", runId, captureLosses.get(runId)?.pending.size ?? 0, err);
       throw err;
     });
   announcing.set(runId, attempt);
@@ -265,6 +310,7 @@ const flushFailuresBeforeCommitForTest = new Map<string, number>();
 const announcementFailuresForTest = new Map<string, number>();
 const announcementGatesForTest = new Map<string, () => Promise<void>>();
 const lastAnnouncementReadForTest = new Map<string, "clean" | "degraded">();
+const flushBatchCommittedHooksForTest = new Map<string, () => void>();
 
 function consumeSimulatedFailure(map: Map<string, number>, runId: string): boolean {
   const left = map.get(runId) ?? 0;
@@ -291,6 +337,11 @@ export function simulateFlushFailureBeforeCommitForTest(runId: string, times = 1
  *  committed, so the announcement must be retried on its own. */
 export function simulateAnnouncementFailureForTest(runId: string, times = 1): void {
   announcementFailuresForTest.set(runId, times);
+}
+
+/** Tests only: run once after the next committed batch is removed from memory. */
+export function afterNextCommittedFlushBatchForTest(runId: string, hook: () => void): void {
+  flushBatchCommittedHooksForTest.set(runId, hook);
 }
 
 /** Tests only: hold every announcement pass for the run open after its seal read.
@@ -328,9 +379,25 @@ export function announcementOwedForTest(runId: string): boolean {
   return pendingAnnouncements.has(runId);
 }
 
-/** Tests only: shorten the retry timer. */
-export function setCaptureLossRetryDelayForTest(ms: number): void {
-  retryMs = ms;
+/** Tests only: shorten the retry timer while preserving production timing by default. */
+export function setCaptureLossRetryDelayForTest(ms: number, capMs = ms * 12): void {
+  retryBaseMs = ms;
+  retryCapMs = capMs;
+}
+
+/** Tests only: the delay armed by the latest failed flush, or the reset base delay. */
+export function captureLossRetryDelayForTest(runId: string): number {
+  const entry = captureLosses.get(runId);
+  if (!entry || !entry.retryTimer) return retryBaseMs;
+  return backoffDelayMs(
+    { baseMs: retryBaseMs, maxMs: retryCapMs },
+    Math.max(0, entry.consecutiveFailures - 1),
+  );
+}
+
+/** Tests only: the delay armed by the latest failed announcement, or the reset base delay. */
+export function announcementRetryDelayForTest(runId: string): number {
+  return announceRetryDelays.get(runId) ?? retryBaseMs;
 }
 
 /** Tests only: lost frames still pending in memory for the run. */
@@ -341,6 +408,31 @@ export function pendingCaptureLossForTest(runId: string): number {
 /** Tests only: announcement retry timers currently armed for the run (0 or 1). */
 export function announceRetryTimersForTest(runId: string): number {
   return announceRetryTimers.has(runId) ? 1 : 0;
+}
+
+/** Tests only: whether a flush retry timer is armed for the run. */
+export function flushRetryTimersForTest(runId: string): number {
+  return captureLosses.get(runId)?.retryTimer ? 1 : 0;
+}
+
+/** Tests only: fire the run's armed flush retry without waiting for wall time. */
+export function runCaptureLossRetryForTest(runId: string): Promise<void> {
+  const entry = captureLosses.get(runId);
+  if (entry?.retryTimer) {
+    clearTimeout(entry.retryTimer);
+    entry.retryTimer = null;
+  }
+  return flushCaptureLoss(runId);
+}
+
+/** Tests only: fire the run's armed announcement retry without waiting for wall time. */
+export function runAnnouncementRetryForTest(runId: string): Promise<void> {
+  const timer = announceRetryTimers.get(runId);
+  if (timer) {
+    clearTimeout(timer);
+    announceRetryTimers.delete(runId);
+  }
+  return announceDegradedSeal(runId);
 }
 
 /** Tests only: forget the in-memory ledger, as a process restart would. */
@@ -354,10 +446,14 @@ export function resetCaptureLossMemoryForTest(): void {
   announcementGeneration.clear();
   announcing.clear();
   announceRetryTimers.clear();
+  announceRetryDelays.clear();
+  announceRetryFailures.clear();
   lostAcknowledgementsForTest.clear();
   flushFailuresBeforeCommitForTest.clear();
   announcementFailuresForTest.clear();
   announcementGatesForTest.clear();
   lastAnnouncementReadForTest.clear();
-  retryMs = DEFAULT_RETRY_MS;
+  flushBatchCommittedHooksForTest.clear();
+  retryBaseMs = DEFAULT_RETRY_MS;
+  retryCapMs = DEFAULT_RETRY_CAP_MS;
 }

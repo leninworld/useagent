@@ -5,7 +5,7 @@
 // — plus crash recovery, concurrent-claim safety, and the backoff/dead-letter policy.
 // DB-backed (useAgent_test).
 
-import { describe, expect, test, beforeAll } from "bun:test";
+import { describe, expect, test, beforeAll, spyOn } from "bun:test";
 import { eq, sql } from "drizzle-orm";
 import { db } from "../src/db/client";
 import { runs, providerEvents, steps, canonicalEvents } from "../src/db/schema";
@@ -29,16 +29,23 @@ import {
   type DeliveredCanonicalEvent,
 } from "../src/runs/canonical-events";
 import {
+  afterNextCommittedFlushBatchForTest,
   announceRetryTimersForTest,
+  announcementRetryDelayForTest,
   announcementGenerationForTest,
   announcementOwedForTest,
   captureLossForRun,
+  captureLossRetryDelayForTest,
   captureLossLock,
   flushCaptureLoss,
+  flushRetryTimersForTest,
   holdAnnouncementForTest,
   lastAnnouncementReadOfTest,
+  noteCaptureLoss,
   pendingCaptureLossForTest,
   resetCaptureLossMemoryForTest,
+  runAnnouncementRetryForTest,
+  runCaptureLossRetryForTest,
   setCaptureLossRetryDelayForTest,
   simulateAnnouncementFailureForTest,
   simulateFlushFailureBeforeCommitForTest,
@@ -302,16 +309,17 @@ describe("canonicalization outbox: a lost capture seals complete_degraded, never
     const { RUN, THREAD } = await seedRun("cob_idempotent_loss");
     await recordProviderEvent({ id: `${RUN}-lost-once`, runId: RUN, threadId: THREAD, provider: "opencode", eventType: null as never });
     await drainProviderEvents(RUN);
-    await flushCaptureLoss(RUN);
+    await runCaptureLossRetryForTest(RUN);
     // The same frame fails again (a re-probe re-ingesting it): still one lost frame.
     await recordProviderEvent({ id: `${RUN}-lost-once`, runId: RUN, threadId: THREAD, provider: "opencode", eventType: null as never });
     await drainProviderEvents(RUN);
-    await flushCaptureLoss(RUN);
+    await runCaptureLossRetryForTest(RUN);
     expect(await captureLossForRun(RUN)).toEqual({ lostFrames: 1, lastError: expect.any(String) });
   });
 
   test("a flush whose commit is acknowledged late keeps the frame pending, counts it once while retries keep failing, and lands it once", async () => {
     const { RUN, THREAD } = await seedRun("cob_lost_ack");
+    setCaptureLossRetryDelayForTest(60_000);
     simulateLostFlushAcknowledgementForTest(RUN, 2);
     await recordProviderEvent({ id: `${RUN}-ack`, runId: RUN, threadId: THREAD, provider: "opencode", eventType: null as never });
     await drainProviderEvents(RUN);
@@ -323,26 +331,76 @@ describe("canonicalization outbox: a lost capture seals complete_degraded, never
     expect(await captureLossForRun(RUN)).toEqual({ lostFrames: 1, lastError: expect.any(String) });
     expect(pendingCaptureLossForTest(RUN)).toBe(1); // still pending: the second retry failed too
     // The next flush succeeds: idempotent landing, tail empty, still one row.
-    await flushCaptureLoss(RUN);
+    await runCaptureLossRetryForTest(RUN);
     expect(pendingCaptureLossForTest(RUN)).toBe(0);
     const again = (await db.execute(sql`select count(*)::int as n from run_capture_loss where run_id = ${RUN}`)) as unknown as Array<{ n: number }>;
     expect(Number(again[0]!.n)).toBe(1);
+    resetCaptureLossMemoryForTest();
   });
 
-  test("the retry timer lands a pending loss on its own", async () => {
+  test("the armed retry lands a pending loss when its timer owns the next attempt", async () => {
     const { RUN, THREAD } = await seedRun("cob_timer");
-    setCaptureLossRetryDelayForTest(20);
+    setCaptureLossRetryDelayForTest(60_000);
     try {
       simulateLostFlushAcknowledgementForTest(RUN);
       await recordProviderEvent({ id: `${RUN}-timer`, runId: RUN, threadId: THREAD, provider: "opencode", eventType: null as never });
       await drainProviderEvents(RUN); // the automatic flush fails; nothing else calls the ledger
       expect(pendingCaptureLossForTest(RUN)).toBe(1);
-      await new Promise((r) => setTimeout(r, 150));
+      expect(flushRetryTimersForTest(RUN)).toBe(1);
+      expect(captureLossRetryDelayForTest(RUN)).toBe(60_000);
+      await runCaptureLossRetryForTest(RUN);
       expect(pendingCaptureLossForTest(RUN)).toBe(0);
     } finally {
-      setCaptureLossRetryDelayForTest(5_000);
+      resetCaptureLossMemoryForTest();
     }
   });
+
+  test("a failed flush warns once with the run and pending frame count", async () => {
+    const { RUN, THREAD } = await seedRun("cob_flush_warning");
+    const warned = spyOn(console, "warn").mockImplementation(() => {});
+    setCaptureLossRetryDelayForTest(60_000);
+    try {
+      simulateFlushFailureBeforeCommitForTest(RUN);
+      noteCaptureLoss(
+        { runId: RUN, threadId: THREAD, id: `${RUN}-warning`, eventType: "part.text" },
+        "capture failed",
+      );
+      await expect(flushCaptureLoss(RUN)).rejects.toThrow("simulated failure before commit");
+      const mine = warned.mock.calls.filter(([message]) =>
+        String(message).startsWith("[capture-loss] flush failed") && String(message).includes(`run ${RUN}`));
+      expect(mine).toHaveLength(1);
+      expect(String(mine[0]![0])).toContain(`run ${RUN}`);
+      expect(String(mine[0]![0])).toContain("1 frame(s) still waiting");
+    } finally {
+      warned.mockRestore();
+      resetCaptureLossMemoryForTest();
+    }
+  }, 15_000);
+
+  test("flush failures back off per run to the cap and success resets the delay", async () => {
+    const { RUN, THREAD } = await seedRun("cob_flush_backoff");
+    const warned = spyOn(console, "warn").mockImplementation(() => {});
+    setCaptureLossRetryDelayForTest(60_000, 720_000);
+    try {
+      simulateFlushFailureBeforeCommitForTest(RUN, 6);
+      noteCaptureLoss(
+        { runId: RUN, threadId: THREAD, id: `${RUN}-backoff`, eventType: "part.text" },
+        "capture failed",
+      );
+      const delays: number[] = [];
+      for (let attempt = 0; attempt < 6; attempt++) {
+        const retry = attempt === 0 ? flushCaptureLoss(RUN) : runCaptureLossRetryForTest(RUN);
+        await expect(retry).rejects.toThrow("simulated failure before commit");
+        delays.push(captureLossRetryDelayForTest(RUN));
+      }
+      expect(delays).toEqual([60_000, 120_000, 240_000, 480_000, 720_000, 720_000]);
+      await runCaptureLossRetryForTest(RUN);
+      expect(captureLossRetryDelayForTest(RUN)).toBe(60_000);
+    } finally {
+      warned.mockRestore();
+      resetCaptureLossMemoryForTest();
+    }
+  }, 15_000);
 
   test("an announcement that fails after its correction committed is retried on its own", async () => {
     const { RUN, THREAD } = await seedRun("cob_announce_retry");
@@ -351,7 +409,7 @@ describe("canonicalization outbox: a lost capture seals complete_degraded, never
       await runCanonicalizationOutboxOnce();
       await new Promise((r) => setTimeout(r, 50));
     }
-    setCaptureLossRetryDelayForTest(20);
+    setCaptureLossRetryDelayForTest(60_000);
     const seen: CanonicalizationComplete[] = [];
     const off = subscribeCanonicalizationComplete(THREAD, (e) => seen.push(e));
     try {
@@ -361,13 +419,145 @@ describe("canonicalization outbox: a lost capture seals complete_degraded, never
       await flushCaptureLoss(RUN); // the rows are down; the failed announcement is not the flush's failure
       expect((await outboxRow(RUN))?.state).toBe("complete_degraded"); // the correction committed
       expect(seen.some((e) => e.runId === RUN)).toBe(false); // but nobody heard yet
-      await new Promise((r) => setTimeout(r, 150));
+      expect(announceRetryTimersForTest(RUN)).toBe(1);
+      expect(announcementRetryDelayForTest(RUN)).toBe(60_000);
+      await runAnnouncementRetryForTest(RUN);
       expect(seen.find((e) => e.runId === RUN)?.degraded).toBe(true); // the timer announced it
     } finally {
       off();
-      setCaptureLossRetryDelayForTest(5_000);
+      resetCaptureLossMemoryForTest();
     }
   });
+
+  test("announcement failures warn once each, back off separately, and reset after success", async () => {
+    const { RUN, THREAD } = await seedRun("cob_announce_backoff");
+    const warned = spyOn(console, "warn").mockImplementation(() => {});
+    setCaptureLossRetryDelayForTest(60_000, 720_000);
+    try {
+      simulateAnnouncementFailureForTest(RUN, 6);
+      noteCaptureLoss(
+        { runId: RUN, threadId: THREAD, id: `${RUN}-announce`, eventType: "part.text" },
+        "capture failed",
+      );
+      const delays: number[] = [];
+      for (let attempt = 0; attempt < 6; attempt++) {
+        if (attempt === 0) await flushCaptureLoss(RUN);
+        else await expect(runAnnouncementRetryForTest(RUN)).rejects.toThrow("simulated announcement failure");
+        delays.push(announcementRetryDelayForTest(RUN));
+      }
+      expect(delays).toEqual([60_000, 120_000, 240_000, 480_000, 720_000, 720_000]);
+      const mine = warned.mock.calls.filter(([message]) =>
+        String(message).startsWith("[capture-loss] seal announcement failed") && String(message).includes(`run ${RUN}`));
+      expect(mine).toHaveLength(6);
+      expect(mine.every(([message]) => String(message).includes(`run ${RUN}`))).toBe(true);
+      expect(mine.every(([message]) => String(message).includes("0 frame(s) still waiting"))).toBe(true);
+      await runAnnouncementRetryForTest(RUN);
+      expect(announcementRetryDelayForTest(RUN)).toBe(60_000);
+      expect(announcementOwedForTest(RUN)).toBe(false);
+    } finally {
+      warned.mockRestore();
+      resetCaptureLossMemoryForTest();
+    }
+  }, 15_000);
+
+  test("an armed flush retry keeps ownership while notes and the outbox sweep add work", async () => {
+    const { RUN, THREAD } = await seedRun("cob_flush_timer_owner");
+    const warned = spyOn(console, "warn").mockImplementation(() => {});
+    setCaptureLossRetryDelayForTest(60_000);
+    try {
+      simulateFlushFailureBeforeCommitForTest(RUN);
+      noteCaptureLoss(
+        { runId: RUN, threadId: THREAD, id: `${RUN}-first`, eventType: "part.text" },
+        "capture failed",
+      );
+      await expect(flushCaptureLoss(RUN)).rejects.toThrow("simulated failure before commit");
+      for (let i = 0; i < 3; i++) {
+        noteCaptureLoss(
+          { runId: RUN, threadId: THREAD, id: `${RUN}-later-${i}`, eventType: "part.text" },
+          "capture failed again",
+        );
+      }
+      void recordProviderEvent({
+        id: `${RUN}-sweep`, runId: RUN, threadId: THREAD, provider: "opencode",
+        eventType: null as never, nativeMessageId: "m-sweep", nativePartId: "p-sweep",
+      });
+      await canonicalizeRun(RUN, THREAD);
+      await Promise.resolve();
+      const mine = warned.mock.calls.filter(([message]) =>
+        String(message).includes(`run ${RUN}`));
+      expect(mine).toHaveLength(1);
+      expect(pendingCaptureLossForTest(RUN)).toBe(5);
+      expect(flushRetryTimersForTest(RUN)).toBe(1);
+      expect(captureLossRetryDelayForTest(RUN)).toBe(60_000);
+    } finally {
+      warned.mockRestore();
+      resetCaptureLossMemoryForTest();
+    }
+  }, 15_000);
+
+  test("an armed announcement retry survives failed-flush and nothing-pending flush paths", async () => {
+    const { RUN, THREAD } = await seedRun("cob_announce_timer_owner");
+    await enqueueCanonicalization(RUN, THREAD);
+    for (let i = 0; i < 30 && (await outboxRow(RUN))?.state !== "complete"; i++) {
+      await runCanonicalizationOutboxOnce();
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    const warned = spyOn(console, "warn").mockImplementation(() => {});
+    setCaptureLossRetryDelayForTest(60_000);
+    try {
+      simulateAnnouncementFailureForTest(RUN);
+      noteCaptureLoss(
+        { runId: RUN, threadId: THREAD, id: `${RUN}-first`, eventType: "part.text" },
+        "capture failed",
+      );
+      await flushCaptureLoss(RUN);
+      expect(announceRetryTimersForTest(RUN)).toBe(1);
+      await flushCaptureLoss(RUN);
+      simulateAnnouncementFailureForTest(RUN);
+      simulateFlushFailureBeforeCommitForTest(RUN);
+      noteCaptureLoss(
+        { runId: RUN, threadId: THREAD, id: `${RUN}-later`, eventType: "part.text" },
+        "capture failed again",
+      );
+      await expect(flushCaptureLoss(RUN)).rejects.toThrow("simulated failure before commit");
+      const announcements = warned.mock.calls.filter(([message]) =>
+        String(message).includes(`seal announcement failed for run ${RUN}`));
+      expect(announcements).toHaveLength(1);
+      expect(announceRetryTimersForTest(RUN)).toBe(1);
+    } finally {
+      warned.mockRestore();
+      resetCaptureLossMemoryForTest();
+    }
+  }, 15_000);
+
+  test("a committed batch resets flush backoff before a later batch fails", async () => {
+    const { RUN, THREAD } = await seedRun("cob_batch_reset");
+    const warned = spyOn(console, "warn").mockImplementation(() => {});
+    setCaptureLossRetryDelayForTest(60_000, 720_000);
+    try {
+      simulateFlushFailureBeforeCommitForTest(RUN, 2);
+      noteCaptureLoss(
+        { runId: RUN, threadId: THREAD, id: `${RUN}-batch-1`, eventType: "part.text" },
+        "capture failed",
+      );
+      await expect(flushCaptureLoss(RUN)).rejects.toThrow("simulated failure before commit");
+      await expect(runCaptureLossRetryForTest(RUN)).rejects.toThrow("simulated failure before commit");
+      expect(captureLossRetryDelayForTest(RUN)).toBe(120_000);
+      afterNextCommittedFlushBatchForTest(RUN, () => {
+        simulateFlushFailureBeforeCommitForTest(RUN);
+        noteCaptureLoss(
+          { runId: RUN, threadId: THREAD, id: `${RUN}-batch-2`, eventType: "part.text" },
+          "later capture failed",
+        );
+      });
+      await expect(runCaptureLossRetryForTest(RUN)).rejects.toThrow("simulated failure before commit");
+      expect(pendingCaptureLossForTest(RUN)).toBe(1);
+      expect(captureLossRetryDelayForTest(RUN)).toBe(60_000);
+    } finally {
+      warned.mockRestore();
+      resetCaptureLossMemoryForTest();
+    }
+  }, 15_000);
 
   test("a committed correction is announced even while a later batch keeps failing", async () => {
     const { RUN, THREAD } = await seedRun("cob_owed_announce");
@@ -378,9 +568,10 @@ describe("canonicalization outbox: a lost capture seals complete_degraded, never
     }
     const seen: CanonicalizationComplete[] = [];
     const off = subscribeCanonicalizationComplete(THREAD, (e) => seen.push(e));
+    setCaptureLossRetryDelayForTest(60_000);
     try {
       // Batch A lands and is acknowledged; its correction commits but its announcement fails,
-      // so the announcement is owed and its retry timer is 5 s away.
+      // so the announcement is owed and its retry timer remains armed.
       simulateAnnouncementFailureForTest(RUN, 1);
       await recordProviderEvent({ id: `${RUN}-owed-a`, runId: RUN, threadId: THREAD, provider: PLATFORM_EVENT_LANES.platform, eventType: null as never });
       await drainProviderEvents(RUN);
@@ -395,8 +586,10 @@ describe("canonicalization outbox: a lost capture seals complete_degraded, never
       await drainProviderEvents(RUN);
       await expect(flushCaptureLoss(RUN)).rejects.toThrow("simulated lost acknowledgement");
       expect(pendingCaptureLossForTest(RUN)).toBe(1); // B is still pending
-      await new Promise((r) => setTimeout(r, 50));
-      expect(seen.find((e) => e.runId === RUN)?.degraded).toBe(true); // A's announcement went out anyway
+      expect(seen.some((e) => e.runId === RUN)).toBe(false);
+      expect(announceRetryTimersForTest(RUN)).toBe(1);
+      await runAnnouncementRetryForTest(RUN);
+      expect(seen.find((e) => e.runId === RUN)?.degraded).toBe(true);
       expect(announcementOwedForTest(RUN)).toBe(false);
     } finally {
       off();
@@ -413,6 +606,7 @@ describe("canonicalization outbox: a lost capture seals complete_degraded, never
     }
     const seen: CanonicalizationComplete[] = [];
     const off = subscribeCanonicalizationComplete(THREAD, (e) => seen.push(e));
+    setCaptureLossRetryDelayForTest(60_000);
     try {
       // The correction lands; its announcement fails twice in a row.
       simulateAnnouncementFailureForTest(RUN, 2);
@@ -421,15 +615,16 @@ describe("canonicalization outbox: a lost capture seals complete_degraded, never
       await new Promise((r) => setTimeout(r, 30));
       expect((await outboxRow(RUN))?.state).toBe("complete_degraded");
       expect(announceRetryTimersForTest(RUN)).toBe(1); // first failure: one timer
-      // Three overlapping callers while attempts still fail: they share one attempt, which
-      // consumes one failure, and exactly one timer is armed between them.
+      // Ordinary callers leave the timer alone and do not consume the next failure.
       await Promise.all([flushCaptureLoss(RUN), flushCaptureLoss(RUN), flushCaptureLoss(RUN)]);
       expect(announceRetryTimersForTest(RUN)).toBe(1);
       expect(announcementOwedForTest(RUN)).toBe(true);
+      await expect(runAnnouncementRetryForTest(RUN)).rejects.toThrow("simulated announcement failure");
+      expect(announceRetryTimersForTest(RUN)).toBe(1);
       // A held attempt is joined, not duplicated, by a loss that lands while it is open: the
       // newer obligation bumps the generation and the same attempt runs once more.
       const hold = holdAnnouncementForTest(RUN);
-      const held = flushCaptureLoss(RUN); // attempt 3 clears the timer, reads the seal, then waits
+      const held = runAnnouncementRetryForTest(RUN); // attempt 3 reads the seal, then waits
       await new Promise((r) => setTimeout(r, 60));
       expect(announceRetryTimersForTest(RUN)).toBe(0);
       await recordProviderEvent({ id: `${RUN}-overlap-late`, runId: RUN, threadId: THREAD, provider: PLATFORM_EVENT_LANES.platform, eventType: null as never });
@@ -444,7 +639,7 @@ describe("canonicalization outbox: a lost capture seals complete_degraded, never
       expect(seen.filter((e) => e.runId === RUN && e.degraded).length).toBeGreaterThanOrEqual(1);
     } finally {
       off();
-      setCaptureLossRetryDelayForTest(5_000);
+      resetCaptureLossMemoryForTest();
     }
   });
 
@@ -457,6 +652,7 @@ describe("canonicalization outbox: a lost capture seals complete_degraded, never
     }
     const seen: CanonicalizationComplete[] = [];
     const off = subscribeCanonicalizationComplete(THREAD, (e) => seen.push(e));
+    setCaptureLossRetryDelayForTest(60_000);
     try {
       // The first batch fails BEFORE it commits: the seal stays clean, the batch stays pending,
       // and the possibly-committed rule still owes an announcement. Its attempt is held open
@@ -471,7 +667,7 @@ describe("canonicalization outbox: a lost capture seals complete_degraded, never
       expect(pendingCaptureLossForTest(RUN)).toBe(1);
       // The pending batch lands for real now: the correction commits and a newer obligation
       // arrives while the held attempt is still in flight and joins it.
-      const landed = flushCaptureLoss(RUN);
+      const landed = runCaptureLossRetryForTest(RUN);
       await new Promise((r) => setTimeout(r, 60));
       expect((await outboxRow(RUN))?.state).toBe("complete_degraded");
       expect(seen.some((e) => e.runId === RUN)).toBe(false);
