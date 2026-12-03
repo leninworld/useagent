@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { isInvalidTextRepresentation } from "../db/pg-errors";
 import type { AppEnv } from "../http";
 import { orgScope } from "../middleware/org";
+import { isUuid } from "../util/uuid";
 import { multipartFileName } from "../uploads/validate";
 import { embeddingsEnabled, embeddingsUnavailableReason, embedOne } from "./embed";
 import {
@@ -305,6 +306,13 @@ knowledgeRoutes.post("/documents", async (c) => {
   }
 });
 
+const documentIdGuard = async (c: Context<AppEnv>, next: () => Promise<void>) => {
+  if (!isUuid(c.req.param("id"))) return c.json({ error: "document not found" }, 404);
+  await next();
+};
+knowledgeRoutes.use("/documents/:id", documentIdGuard);
+knowledgeRoutes.use("/documents/:id/*", documentIdGuard);
+
 // GET /api/knowledge/documents/:id — one document with its content, and the
 // first page of its revisions, newest first; `revisions_next_cursor` continues
 // them on GET /documents/:id/revisions.
@@ -413,6 +421,12 @@ knowledgeRoutes.post("/documents/:id/archive", async (c) => {
 });
 
 // PATCH /api/knowledge/:id — pin / unpin.
+const recordIdGuard = async (c: Context<AppEnv>, next: () => Promise<void>) => {
+  if (!isUuid(c.req.param("id"))) return c.json({ error: "record not found" }, 404);
+  await next();
+};
+knowledgeRoutes.use("/:id", recordIdGuard);
+
 knowledgeRoutes.patch("/:id", async (c) => {
   let body: { pinned?: unknown };
   try {

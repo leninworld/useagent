@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import type { AppEnv } from "../http";
 import { orgScope } from "../middleware/org";
 import {
@@ -16,10 +16,16 @@ import {
 } from "./service";
 import { runCreateBodyLimit } from "../runs/run-create-policy";
 import { firingPageBody, firingPageRequest } from "./history-page";
+import { isUuid } from "../util/uuid";
 
 export const schedulesRoutes = new Hono<AppEnv>();
 
 schedulesRoutes.use("*", orgScope);
+
+function scheduleId(c: Context<AppEnv>): string | null {
+  const id = c.req.param("id");
+  return id && isUuid(id) ? id : null;
+}
 
 // List all automations for the active org (newest first). The `schedules`
 // envelope is retained for backward-compatible clients and resumed sessions.
@@ -63,7 +69,8 @@ schedulesRoutes.post("/", runCreateBodyLimit, async (c) => {
 
 // Update a schedule (partial) — enable/disable or edit its fields.
 schedulesRoutes.patch("/:id", runCreateBodyLimit, async (c) => {
-  const id = c.req.param("id");
+  const id = scheduleId(c);
+  if (!id) return c.json({ error: "schedule not found" }, 404);
   let body: Record<string, unknown>;
   try {
     body = (await c.req.json()) as Record<string, unknown>;
@@ -81,7 +88,9 @@ schedulesRoutes.patch("/:id", runCreateBodyLimit, async (c) => {
 
 // Manual fire: create a real run now and record a `manual` firing.
 schedulesRoutes.post("/:id/run-now", async (c) => {
-  const schedule = await getScheduleForOrg(c.get("orgId"), c.req.param("id"));
+  const id = scheduleId(c);
+  if (!id) return c.json({ error: "schedule not found" }, 404);
+  const schedule = await getScheduleForOrg(c.get("orgId"), id);
   if (!schedule) return c.json({ error: "schedule not found" }, 404);
   try {
     const runId = await runScheduleNow(schedule, c.get("userId") ?? null);
@@ -96,7 +105,9 @@ schedulesRoutes.post("/:id/run-now", async (c) => {
 // default 50) at a time. `next_cursor` goes back as `?cursor=`, with the same
 // limit, for the older firings.
 schedulesRoutes.get("/:id/history", async (c) => {
-  const schedule = await getScheduleForOrg(c.get("orgId"), c.req.param("id"));
+  const id = scheduleId(c);
+  if (!id) return c.json({ error: "schedule not found" }, 404);
+  const schedule = await getScheduleForOrg(c.get("orgId"), id);
   if (!schedule) return c.json({ error: "schedule not found" }, 404);
   const page = firingPageRequest(c.req.query("limit"), c.req.query("cursor"));
   if ("error" in page) return c.json({ error: page.error }, 400);
@@ -106,8 +117,10 @@ schedulesRoutes.get("/:id/history", async (c) => {
 // Delete a schedule and its firing projection rows. Runs created by old firings
 // remain in the durable run log.
 schedulesRoutes.delete("/:id", async (c) => {
+  const id = scheduleId(c);
+  if (!id) return c.json({ error: "schedule not found" }, 404);
   try {
-    await deleteScheduleForOrg(c.get("orgId"), c.req.param("id"), c.get("userId") ?? null);
+    await deleteScheduleForOrg(c.get("orgId"), id, c.get("userId") ?? null);
     return c.body(null, 204);
   } catch (error) {
     if (error instanceof ScheduleServiceError) return c.json(error.body, error.status);

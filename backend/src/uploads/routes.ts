@@ -1,4 +1,4 @@
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import type { AppEnv } from "../http";
 import { artifactStorage } from "../artifacts/storage";
 import { orgScope } from "../middleware/org";
@@ -12,6 +12,7 @@ import {
 } from "./repo";
 import { UploadScanError, UploadScannerUnavailableError } from "./scan";
 import { multipartFileName, validateUploadName } from "./validate";
+import { isUuid } from "../util/uuid";
 
 export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 const MAX_UPLOADS_OVERHEAD = 1024 * 1024;
@@ -78,6 +79,13 @@ uploadRoutes.post("/", async (c) => {
   }
   return c.json({ upload: toUserUploadDescriptor(row) }, 201);
 });
+
+const uploadIdGuard = async (c: Context<AppEnv>, next: () => Promise<void>) => {
+  if (!isUuid(c.req.param("id"))) return c.json({ error: "not found" }, 404);
+  await next();
+};
+uploadRoutes.use("/:id", uploadIdGuard);
+uploadRoutes.use("/:id/*", uploadIdGuard);
 
 uploadRoutes.delete("/:id", async (c) => {
   const userId = c.get("userId");

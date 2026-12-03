@@ -2,6 +2,7 @@ import { Hono } from "hono";
 import type { AppEnv } from "../http";
 import { orgScope } from "../middleware/org";
 import { isPgInteger } from "../util/pg-integer";
+import { isUuid } from "../util/uuid";
 import {
   ensureProject,
   getProjectForOrg,
@@ -48,7 +49,9 @@ projectsRoutes.post("/", async (c) => {
 });
 
 projectsRoutes.patch("/:id", async (c) => {
-  const current = await getProjectForOrg(c.get("orgId"), c.req.param("id"));
+  const id = c.req.param("id");
+  if (!isUuid(id)) return c.json({ error: "project not found" }, 404);
+  const current = await getProjectForOrg(c.get("orgId"), id);
   if (!current) return c.json({ error: "project not found" }, 404);
   const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
   if (!body) return c.json({ error: "invalid JSON body" }, 400);

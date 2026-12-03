@@ -3,6 +3,7 @@ import { TASK_STATUSES, type TaskStatus } from "../db/schema";
 import type { AppEnv } from "../http";
 import { orgScope } from "../middleware/org";
 import { isPgInteger } from "../util/pg-integer";
+import { isUuid } from "../util/uuid";
 import {
   createTask,
   deleteTask,
@@ -48,6 +49,9 @@ function isTaskStatus(v: unknown): v is TaskStatus {
 tasksRoutes.get("/", async (c) => {
   const project = c.req.query("project");
   const projectId = c.req.query("project_id");
+  if (projectId !== undefined && !isUuid(projectId)) {
+    return c.json({ error: "not_found" }, 404);
+  }
   const rawLimit = Number(c.req.query("limit") ?? 100);
   const limit = Number.isFinite(rawLimit) ? Math.trunc(rawLimit) : 100;
   const rawCursor = c.req.query("cursor");

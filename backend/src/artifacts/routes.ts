@@ -52,6 +52,7 @@ import { publishOrgChange } from "../runs/org-signals";
 import { UploadClaimError } from "../uploads/repo";
 import { contentDisposition } from "../util/content-disposition";
 import { getArtifactQualityForOrg } from "./quality";
+import { isUuid } from "../util/uuid";
 
 function parseRange(value: string | undefined, size: number): ArtifactByteRange | null {
   if (!value) return null;
@@ -147,6 +148,7 @@ artifactRoutes.get("/", async (c) => {
 artifactRoutes.get("/runs/:runId/archive", async (c) => {
   const orgId = c.get("orgId");
   const runId = c.req.param("runId");
+  if (!isUuid(runId)) return c.json({ error: "no artifacts to archive" }, 404);
   const rows = await listRunArtifactFilesForOrg({ orgId, runId, limit: ARCHIVE_MAX_ENTRIES + 1 });
   if (rows.length === 0) return c.json({ error: "no artifacts to archive" }, 404);
   if (rows.length > ARCHIVE_MAX_ENTRIES) {
@@ -232,6 +234,13 @@ artifactRoutes.post("/", async (c) => {
     throw error;
   }
 });
+
+const artifactIdGuard = async (c: Context<AppEnv>, next: () => Promise<void>) => {
+  if (!isUuid(c.req.param("id"))) return c.json({ error: "not found" }, 404);
+  await next();
+};
+artifactRoutes.use("/:id", artifactIdGuard);
+artifactRoutes.use("/:id/*", artifactIdGuard);
 
 artifactRoutes.get("/:id", async (c) => {
   const row = await getArtifactForOrg(c.get("orgId"), c.req.param("id"));
@@ -480,6 +489,7 @@ artifactRoutes.get("/:id/proposals", async (c) => {
 // Fold a pending proposal into mainline as a new revision, preserving provenance.
 artifactRoutes.post("/:id/proposals/:proposalId/accept", async (c) => {
   const orgId = c.get("orgId");
+  if (!isUuid(c.req.param("proposalId"))) return c.json({ error: "not found" }, 404);
   const artifact = await getArtifactForOrg(orgId, c.req.param("id"));
   if (!artifact?.workpieceKind) return c.json({ error: "not found" }, 404);
 
@@ -519,6 +529,7 @@ artifactRoutes.post("/:id/proposals/:proposalId/accept", async (c) => {
 // Drop a pending proposal, recording the dismissal in history; mainline untouched.
 artifactRoutes.post("/:id/proposals/:proposalId/dismiss", async (c) => {
   const orgId = c.get("orgId");
+  if (!isUuid(c.req.param("proposalId"))) return c.json({ error: "not found" }, 404);
   const artifact = await getArtifactForOrg(orgId, c.req.param("id"));
   if (!artifact?.workpieceKind) return c.json({ error: "not found" }, 404);
 
