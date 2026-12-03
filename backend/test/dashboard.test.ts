@@ -191,7 +191,25 @@ test("dashboard summary uses the member's zone for local days and Monday weeks",
 
   expect(result.status).toBe(200);
   expect(result.body.timezone).toBe(timeZone);
-  expect(result.body.stats.completed_today).toBe(1);
+  const stored = (await db.execute(sql`
+    select id, settled_at::text as settled,
+      (date_trunc('day', now() at time zone ${timeZone}) at time zone ${timeZone})::text as boundary
+    from runs where org_id = ${zonedSession.orgId} order by settled_at
+  `)) as unknown as Array<{ id: string; settled: string; boundary: string }>;
+  // Every fact the count depends on, so a failure shows which one moved.
+  expect({
+    completedToday: result.body.stats.completed_today,
+    stored: stored.map((row) => row.id),
+    midnight: midnight.toISOString(),
+    boundary: stored[0]?.boundary,
+    settled: stored.map((row) => row.settled),
+  }).toEqual({
+    completedToday: 1,
+    stored: [beforeId, afterId],
+    midnight: midnight.toISOString(),
+    boundary: expect.any(String),
+    settled: expect.any(Array),
+  });
   expect(result.body.daily.at(-1)).toMatchObject({ key: dateKey(today), completed: 1 });
   expect(result.body.daily.at(-2)?.completed).toBe(1);
   expect(result.body.weekly.at(-1)).toMatchObject({ key: dateKey(monday), runs: 1 });
