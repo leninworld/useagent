@@ -48,7 +48,8 @@ projectsRoutes.post("/", async (c) => {
 });
 
 projectsRoutes.patch("/:id", async (c) => {
-  const current = await getProjectForOrg(c.get("orgId"), c.req.param("id"));
+  const id = c.req.param("id");
+  const current = await getProjectForOrg(c.get("orgId"), id);
   if (!current) return c.json({ error: "project not found" }, 404);
   const body = (await c.req.json().catch(() => null)) as Record<string, unknown> | null;
   if (!body) return c.json({ error: "invalid JSON body" }, 400);
