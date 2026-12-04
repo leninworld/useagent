@@ -31,7 +31,7 @@ jobs:
       FRONTEND_ORIGIN: http://localhost:3400
       BETTER_AUTH_URL: http://localhost:3507
       USEAGENT_API_ORIGIN: http://localhost:3507
-      USEAGENT_DEV_MODE: "1"
+      USEAGENT_DEV_MODE: "true"
       ALLOW_DEV_ORG: "0"
       WORKER_STEP_DELAY_MS: "80"
       FREE_MODEL_QUALIFIER: "off"
@@ -78,6 +78,7 @@ jobs:
           bun -e '
             import { appendFileSync } from "node:fs";
             const password = `${crypto.randomUUID()}Aa1!`;
+            console.log(`::add-mask::${password}`);
             const envFile = process.env.GITHUB_ENV;
             if (!envFile) throw new Error("GITHUB_ENV is required");
             appendFileSync(envFile, `PRODUCT_SCREENSHOT_PASSWORD=${password}\n`);
