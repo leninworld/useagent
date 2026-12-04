@@ -541,6 +541,7 @@ try {
     await page.goto(`${baseUrl}${spec.path}`, { waitUntil: "domcontentloaded" });
     await waitForHeading(spec);
     await waitForAppNetworkIdle();
+    await dismissScriptedEngineNotice(spec.file);
     if (spec.afterLoad) await spec.afterLoad();
     if (spec.afterLoad) await waitForAppNetworkIdle();
     await page.waitForTimeout(200);
