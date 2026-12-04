@@ -35,7 +35,7 @@
  * Configuration: the reference names every setting read in backend/src/env.ts and every sandbox provider src/plugin.ts (direct reads, reads through a named constant, credentialEnv and templateEnv).
  */
 import { expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { posix, resolve } from "node:path";
 
 const ROOT = resolve(import.meta.dir, "..");
@@ -371,6 +371,81 @@ test("every path an agent doc or docs-site page cites exists", () => {
   const misses = missingPaths();
   if (misses.length) console.log(`[agent-docs] fix the doc or the path:\n${misses.join("\n")}`);
   expect(misses).toEqual([]);
+});
+
+const PRODUCT_SCREEN_PAGES = [
+  "artifacts",
+  "automations",
+  "bots",
+  "dashboard",
+  "knowledge-and-wiki",
+  "learnings",
+  "memory-hub",
+  "review-and-apps",
+  "secrets",
+  "session-view",
+  "settings",
+  "skills-and-playbooks",
+  "task-composer",
+  "tasks",
+  "themes-and-design",
+].map((name) => `docs-site/docs/product/${name}.mdx`);
+
+test("every Product screen page has a small public image with alt text", () => {
+  let checked = 0;
+  const problems: string[] = [];
+  for (const page of PAGES.filter((path) => path.startsWith("docs-site/docs/product/"))) {
+    const tags = [...read(page).matchAll(/<img\b[\s\S]*?\/>/g)].map((match) => match[0]);
+    const publicImages = tags
+      .map((tag) => ({
+        src: /\bsrc="([^"]+)"/.exec(tag)?.[1] ?? "",
+        alt: /\balt="([^"]*)"/.exec(tag)?.[1] ?? "",
+        width: /\bwidth="(\d+)"/.exec(tag)?.[1] ?? "",
+        height: /\bheight="(\d+)"/.exec(tag)?.[1] ?? "",
+      }))
+      .filter((image) => image.src.startsWith("/"));
+
+    if (PRODUCT_SCREEN_PAGES.includes(page)) {
+      if (publicImages.length === 0) problems.push(`${page} must reference a public screenshot`);
+      for (const image of publicImages) {
+        if (image.alt.trim().length === 0) problems.push(`${page} image alt text must not be empty`);
+      }
+    }
+
+    for (const image of publicImages) {
+      const relative = `docs-site/public${image.src.split(/[?#]/, 1)[0]}`;
+      const absolute = resolve(ROOT, relative);
+      const present = existsSync(absolute);
+      if (!present) problems.push(`${page} references missing ${relative}`);
+      if (present) {
+        const bytes = statSync(absolute).size;
+        if (bytes > 300 * 1024) problems.push(`${relative} is ${bytes} bytes, above 300 KB`);
+        const png = readFileSync(absolute);
+        const signature = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+        if (png.length < 24 || !png.subarray(0, 8).equals(signature)) {
+          problems.push(`${relative} does not have the PNG signature`);
+        } else if (png.subarray(12, 16).toString("ascii") !== "IHDR") {
+          problems.push(`${relative} does not start with a PNG IHDR chunk`);
+        } else {
+          const pngWidth = png.readUInt32BE(16);
+          const pngHeight = png.readUInt32BE(20);
+          const declaredWidth = Number(image.width);
+          const declaredHeight = Number(image.height);
+          if (!image.width || !image.height) {
+            problems.push(`${page} image must declare numeric width and height`);
+          } else if (pngWidth !== declaredWidth || pngHeight !== declaredHeight) {
+            problems.push(
+              `${page} declares ${declaredWidth}x${declaredHeight} for ${relative}, but its PNG IHDR is ${pngWidth}x${pngHeight}`,
+            );
+          }
+        }
+      }
+      checked += 1;
+    }
+  }
+  expect(checked).toBeGreaterThan(0);
+  if (problems.length) console.log(`[agent-docs] fix Product screenshots:\n${problems.join("\n")}`);
+  expect(problems).toEqual([]);
 });
 
 test("every symbol an agent doc cites is declared where it says", () => {
