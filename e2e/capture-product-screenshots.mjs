@@ -1,0 +1,550 @@
+import { existsSync, mkdirSync, statSync } from "node:fs";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const workspaceRoot = resolve(import.meta.dir, "..");
+const sourceRoot = existsSync(resolve(workspaceRoot, "frontend"))
+  ? workspaceRoot
+  : resolve(workspaceRoot, "source");
+const playwrightEntry = resolve(sourceRoot, "frontend/node_modules/playwright-core/index.mjs");
+if (!existsSync(playwrightEntry)) {
+  throw new Error(`playwright-core is missing at ${playwrightEntry}`);
+}
+const { chromium } = await import(pathToFileURL(playwrightEntry).href);
+
+const baseUrl = process.env.PRODUCT_SCREENSHOT_BASE_URL ?? "http://localhost:3400";
+const password = process.env.PRODUCT_SCREENSHOT_PASSWORD;
+if (!password) throw new Error("PRODUCT_SCREENSHOT_PASSWORD is required");
+
+const outputDir = resolve(sourceRoot, "docs-site/public/screenshots");
+mkdirSync(outputDir, { recursive: true });
+
+const expectedFiles = [
+  "artifacts.png",
+  "automations.png",
+  "bots.png",
+  "dashboard.png",
+  "knowledge-and-wiki.png",
+  "learnings.png",
+  "memory-hub.png",
+  "review-and-apps.png",
+  "secrets.png",
+  "session-view.png",
+  "settings.png",
+  "skills-and-playbooks.png",
+  "task-composer.png",
+  "tasks.png",
+  "themes-and-design.png",
+];
+const maxBytes = 300 * 1024;
+
+const browser = await chromium.launch({
+  executablePath: "/usr/bin/google-chrome",
+  headless: true,
+  args: ["--no-sandbox", "--disable-dev-shm-usage"],
+});
+const context = await browser.newContext({
+  baseURL: baseUrl,
+  viewport: { width: 1280, height: 800 },
+  deviceScaleFactor: 1,
+  colorScheme: "light",
+  reducedMotion: "reduce",
+});
+await context.addInitScript(() => {
+  localStorage.setItem("theme", "light");
+  document.documentElement.classList.remove(
+    "dark",
+    "dusk",
+    "aura",
+    "harbor",
+    "phosphor",
+    "phosphor-light",
+    "sakura",
+    "sakura-night",
+    "slate",
+    "ember",
+    "neobrutal",
+  );
+  document.documentElement.classList.add("light");
+});
+
+const page = await context.newPage();
+const activeRequests = new Set();
+const ignoredStreams = new Set();
+const isLongLived = (request) => {
+  const url = new URL(request.url());
+  return request.resourceType() === "eventsource"
+    || request.resourceType() === "websocket"
+    || url.pathname.endsWith("/thread-events")
+    || url.pathname === "/api/runs/changes";
+};
+page.on("request", (request) => {
+  if (isLongLived(request)) ignoredStreams.add(new URL(request.url()).pathname);
+  else activeRequests.add(request);
+});
+const requestDone = (request) => activeRequests.delete(request);
+page.on("requestfinished", requestDone);
+page.on("requestfailed", requestDone);
+
+async function waitForAppNetworkIdle() {
+  const deadline = Date.now() + 30_000;
+  let idleSince = 0;
+  while (Date.now() < deadline) {
+    if (activeRequests.size === 0) {
+      if (idleSince === 0) idleSince = Date.now();
+      if (Date.now() - idleSince >= 750) {
+        console.log(
+          `[capture] network idle; ignored live streams: ${[...ignoredStreams].join(", ") || "none"}`,
+        );
+        return;
+      }
+    } else {
+      idleSince = 0;
+    }
+    await page.waitForTimeout(100);
+  }
+  const pending = [...activeRequests].map((request) => request.url());
+  throw new Error(`Network did not become idle. Pending requests: ${pending.join(", ")}`);
+}
+
+async function browserJson(path, init = {}) {
+  return page.evaluate(
+    async ({ path, init }) => {
+      const response = await fetch(path, {
+        method: init.method ?? "GET",
+        credentials: "include",
+        headers: {
+          ...(init.body === undefined ? {} : { "content-type": "application/json" }),
+          ...(init.headers ?? {}),
+        },
+        body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      });
+      const text = await response.text();
+      let body = null;
+      try {
+        body = text ? JSON.parse(text) : null;
+      } catch {
+        body = text;
+      }
+      return { ok: response.ok, status: response.status, body };
+    },
+    { path, init },
+  );
+}
+
+async function api(path, init = {}, label = path) {
+  const response = await browserJson(path, init);
+  if (!response.ok) {
+    throw new Error(`${label} failed with ${response.status}: ${JSON.stringify(response.body)}`);
+  }
+  console.log(`[seed] ${label}: ${response.status}`);
+  return response.body;
+}
+
+await page.goto(`${baseUrl}/login`, { waitUntil: "domcontentloaded" });
+const signup = await browserJson("/api/auth/sign-up/email", {
+  method: "POST",
+  body: { name: "Ada Lovelace", email: "ada@example.com", password },
+});
+if (!signup.ok) {
+  throw new Error(`Made-up account sign-up failed with ${signup.status}: ${JSON.stringify(signup.body)}`);
+}
+const session = await api("/api/auth/get-session", {}, "verify Ada Lovelace session");
+if (session?.user?.name !== "Ada Lovelace" || session?.user?.email !== "ada@example.com") {
+  throw new Error("The authenticated session is not the made-up screenshot account");
+}
+console.log("[auth] signed in as Ada Lovelace in the personal workspace created by sign-up");
+
+const runPrompts = [
+  "Draft a launch checklist",
+  "Summarize the README in three bullets",
+  "Review the release notes for action items",
+];
+const runs = [];
+for (const [index, prompt] of runPrompts.entries()) {
+  const created = await api(
+    "/api/runs",
+    {
+      method: "POST",
+      headers: { "Idempotency-Key": `product-screenshot-run-${index + 1}` },
+      body: { prompt },
+    },
+    `create mock run ${index + 1}`,
+  );
+  runs.push({ id: created.id, prompt });
+}
+
+for (const run of runs) {
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    const body = await api(`/api/runs/${run.id}?thread=1`, {}, `poll run ${run.id}`);
+    const status = body?.thread?.find((item) => item.id === run.id)?.status;
+    if (status === "completed") break;
+    if (status === "failed" || status === "cancelled") {
+      throw new Error(`Run ${run.id} settled as ${status}`);
+    }
+    await page.waitForTimeout(150);
+  }
+  const final = await api(`/api/runs/${run.id}`, {}, `verify run ${run.id}`);
+  if (final?.status !== "completed") throw new Error(`Run ${run.id} did not complete in time`);
+}
+
+async function waitForCompletedRun(runId, label) {
+  const deadline = Date.now() + 30_000;
+  while (Date.now() < deadline) {
+    const body = await api(`/api/runs/${runId}`, {}, `poll ${label}`);
+    if (body?.status === "completed") return;
+    if (body?.status === "failed" || body?.status === "cancelled") {
+      throw new Error(`${label} settled as ${body.status}`);
+    }
+    await page.waitForTimeout(150);
+  }
+  throw new Error(`${label} did not complete in time`);
+}
+
+const launchSkill = await api(
+  "/api/skills",
+  {
+    method: "POST",
+    body: {
+      name: "Launch review",
+      kind: "skill",
+      description: "Check a launch plan for owners, dates, risks, and follow-up.",
+      tags: ["launch", "review"],
+      sections: {
+        overview: ["Read the launch goal and constraints."],
+        procedure: ["Check owners and dates.", "List risks and follow-up."],
+        verify: ["Confirm every action has an owner."],
+      },
+    },
+  },
+  "create launch review skill",
+);
+await api(
+  "/api/skills",
+  {
+    method: "POST",
+    body: {
+      name: "Weekly release briefing",
+      kind: "playbook",
+      description: "Prepare a short weekly release briefing from finished work.",
+      tags: ["release", "weekly"],
+      sections: {
+        overview: ["Collect finished work and open risks."],
+        procedure: ["Group changes by audience.", "Write the three next actions."],
+        verify: ["Keep the briefing grounded in finished work."],
+      },
+    },
+  },
+  "create weekly release playbook",
+);
+
+const botEnvelope = await api(
+  "/api/bots",
+  {
+    method: "POST",
+    body: {
+      name: "Release guide",
+      title: "Keeps launch work organized",
+      rules: "Use short checklists. Name owners and dates. Ask before sending messages.",
+      engine: "mock",
+      skillIds: [launchSkill.id],
+      repos: [],
+      memoryScope: "org",
+      avatarTone: "blue",
+      avatarIcon: "robot",
+    },
+  },
+  "create release guide bot",
+);
+const bot = botEnvelope.bot;
+const botRun = await api(
+  `/api/bots/${bot.id}/messages`,
+  {
+    method: "POST",
+    headers: { "Idempotency-Key": "product-screenshot-bot-message" },
+    body: { text: "Prepare the launch review for this week" },
+  },
+  "start the bot home thread",
+);
+await waitForCompletedRun(botRun.id, "bot home run");
+await api(
+  `/api/bots/${bot.id}/routines`,
+  {
+    method: "POST",
+    body: {
+      name: "Weekly launch review",
+      prompt: "Review launch tasks and list the next owners",
+      cron: "0 9 * * 1",
+      timezone: "UTC",
+      enabled: false,
+    },
+  },
+  "create paused bot routine",
+);
+
+await api(
+  "/api/automations",
+  {
+    method: "POST",
+    body: {
+      name: "Monday release summary",
+      prompt: "Summarize finished release work and open risks",
+      cron: "30 9 * * 1",
+      timezone: "UTC",
+      engine: "mock",
+    },
+  },
+  "create paused automation",
+);
+
+const project = await api(
+  "/api/projects",
+  {
+    method: "POST",
+    body: { key: "useagent/docs", display_name: "UseAgent docs", repo_full_name: "useagent/docs" },
+  },
+  "create screenshot project",
+);
+const taskSeeds = [
+  ["Draft the launch notes", "todo"],
+  ["Review the Product docs", "in_progress"],
+  ["Confirm the release checklist", "done"],
+];
+for (const [title, status] of taskSeeds) {
+  await api(
+    "/api/tasks",
+    {
+      method: "POST",
+      body: {
+        project_id: project.id,
+        title,
+        body: "Made-up project work for the Product documentation capture.",
+        status,
+      },
+    },
+    `create ${status} task`,
+  );
+}
+
+const knowledgeSeeds = [
+  ["Release notes use plain language", "Use short headings and name the next action."],
+  ["Launch reviews need owners", "Every launch checklist item needs one named owner and a date."],
+];
+for (const [index, [name, content]] of knowledgeSeeds.entries()) {
+  await api(
+    "/api/knowledge/ingest",
+    {
+      method: "POST",
+      body: {
+        meta: {
+          source_type: "document",
+          external_id: `product-screenshot-knowledge-${index + 1}`,
+          connector_instance_id: "manual:product-screenshots",
+          created_at: new Date().toISOString(),
+          domain: "UseAgent docs",
+        },
+        text: `${name}\n\n${content}`,
+      },
+    },
+    `ingest knowledge entry ${index + 1}`,
+  );
+}
+
+const wikiEnvelope = await api(
+  "/api/knowledge/documents",
+  {
+    method: "POST",
+    body: {
+      title: "Release workflow",
+      content: "# Release workflow\n\nReview the checklist, name each owner, and record the next action.",
+      collection: "UseAgent docs",
+      slug: "release-workflow",
+      source: "product-screenshot-seed",
+    },
+  },
+  "create wiki document",
+);
+await api(
+  `/api/knowledge/documents/${wikiEnvelope.document.id}/publish`,
+  { method: "POST", body: {} },
+  "publish wiki document",
+);
+
+await api(
+  "/api/secrets/DOCS_PREVIEW_TOKEN",
+  { method: "PUT", body: { value: "fake-screenshot-value", kind: "env" } },
+  "store fake secret metadata",
+);
+
+await api(
+  "/api/artifacts",
+  {
+    method: "POST",
+    body: {
+      run_id: runs[0].id,
+      thread_id: runs[0].id,
+      kind: "document",
+      name: "launch-checklist.docx",
+    },
+  },
+  "create launch checklist artifact",
+);
+await api(
+  "/api/artifacts",
+  {
+    method: "POST",
+    body: {
+      run_id: runs[1].id,
+      thread_id: runs[1].id,
+      kind: "spreadsheet",
+      name: "release-actions.xlsx",
+    },
+  },
+  "create release actions artifact",
+);
+
+const captureTimeStyle = `
+  nextjs-portal,
+  [data-nextjs-toast],
+  [data-next-badge-root],
+  #__next-build-watcher {
+    display: none !important;
+  }
+`;
+
+async function waitForHeading(spec) {
+  const locator = spec.headingText
+    ? page.getByText(spec.heading, { exact: true })
+    : page.getByRole("heading", { name: spec.heading, exact: true });
+  await locator.first().waitFor({ state: "visible", timeout: 30_000 });
+  console.log(`[capture] main heading ready: ${spec.heading}`);
+}
+
+async function assertHealthyPage(name) {
+  const result = await page.evaluate(() => {
+    const visible = (element) => {
+      const style = getComputedStyle(element);
+      const box = element.getBoundingClientRect();
+      return style.visibility !== "hidden" && style.display !== "none" && box.width > 0 && box.height > 0;
+    };
+    const loginForms = [...document.querySelectorAll("form")]
+      .filter((form) => visible(form) && form.querySelector('input[type="password"]'))
+      .map((form) => form.textContent?.trim() ?? "");
+    const alerts = [...document.querySelectorAll('[role="alert"]')]
+      .filter(visible)
+      .map((element) => element.textContent?.trim() ?? "")
+      .filter(Boolean);
+    const patterns = [
+      /something went wrong/i,
+      /failed to load/i,
+      /backend (?:is )?(?:unavailable|unreachable)/i,
+      /unable to (?:load|fetch|connect)/i,
+      /an error occurred/i,
+      /page not found/i,
+    ];
+    const errorText = [...document.body.querySelectorAll("p, span, h1, h2, h3")]
+      .filter((element) => visible(element) && element.children.length === 0)
+      .map((element) => element.textContent?.trim() ?? "")
+      .filter((text) => text && patterns.some((pattern) => pattern.test(text)));
+    return {
+      path: location.pathname,
+      loginForms,
+      alerts,
+      errorText: [...new Set(errorText)],
+    };
+  });
+  console.log(
+    `[check] ${name}: path=${result.path}; login forms=${result.loginForms.length}; alerts=${result.alerts.length}; error text=${result.errorText.length}`,
+  );
+  if (result.path.startsWith("/login") || result.loginForms.length > 0) {
+    throw new Error(`${name} shows the login page`);
+  }
+  if (result.alerts.length > 0 || result.errorText.length > 0) {
+    throw new Error(
+      `${name} shows an error state: ${[...result.alerts, ...result.errorText].join(" | ")}`,
+    );
+  }
+}
+
+async function writeBoundedScreenshot(spec) {
+  const path = resolve(outputDir, spec.file);
+  for (const height of [800, 700, 620]) {
+    await page.setViewportSize({ width: 1280, height });
+    await page.screenshot({ path, type: "png", animations: "disabled" });
+    const bytes = statSync(path).size;
+    console.log(`[capture] ${spec.file}: ${bytes} bytes at 1280x${height}`);
+    if (bytes <= maxBytes) return;
+  }
+  throw new Error(`${spec.file} is larger than 300 KB after reducing viewport height`);
+}
+
+const pages = [
+  { file: "task-composer.png", path: "/agent/new", heading: "What do you want done?" },
+  { file: "dashboard.png", path: "/dashboard", heading: "Welcome back" },
+  {
+    file: "session-view.png",
+    path: `/session/${runs[0].id}`,
+    heading: "Draft a launch checklist",
+    headingText: true,
+  },
+  {
+    file: "bots.png",
+    path: `/bots/${bot.id}`,
+    heading: "Release guide",
+    headingText: true,
+    afterLoad: async () => {
+      await page.getByRole("button", { name: "Bot details" }).click();
+      await page.getByRole("heading", { name: "Routines", exact: true }).scrollIntoViewIfNeeded();
+    },
+  },
+  { file: "skills-and-playbooks.png", path: "/skills", heading: "Skills" },
+  { file: "knowledge-and-wiki.png", path: "/knowledge", heading: "Knowledge" },
+  { file: "memory-hub.png", path: "/memory", heading: "Memory" },
+  { file: "learnings.png", path: "/learnings", heading: "Learnings" },
+  { file: "artifacts.png", path: "/artifacts", heading: "Artifacts" },
+  { file: "automations.png", path: "/agent/automations", heading: "Automations" },
+  { file: "tasks.png", path: "/tasks?project=useagent%2Fdocs", heading: "Tasks" },
+  { file: "secrets.png", path: "/secrets", heading: "Secrets" },
+  { file: "settings.png", path: "/settings", heading: "Settings" },
+  { file: "review-and-apps.png", path: "/review", heading: "Pull requests" },
+  {
+    file: "themes-and-design.png",
+    path: "/agent/new",
+    heading: "What do you want done?",
+    afterLoad: async () => {
+      await page.getByRole("button", { name: "Change theme" }).click();
+      await page.getByRole("menu", { name: "Theme" }).waitFor({ state: "visible" });
+    },
+  },
+];
+
+try {
+  for (const spec of pages) {
+    ignoredStreams.clear();
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${baseUrl}${spec.path}`, { waitUntil: "domcontentloaded" });
+    await waitForHeading(spec);
+    await waitForAppNetworkIdle();
+    if (spec.afterLoad) await spec.afterLoad();
+    if (spec.afterLoad) await waitForAppNetworkIdle();
+    await page.waitForTimeout(200);
+    await assertHealthyPage(spec.file);
+    await page.addStyleTag({ content: captureTimeStyle });
+    await writeBoundedScreenshot(spec);
+  }
+
+  const problems = [];
+  for (const file of expectedFiles) {
+    const path = resolve(outputDir, file);
+    if (!existsSync(path)) problems.push(`${file} is missing`);
+    else if (statSync(path).size > maxBytes) problems.push(`${file} is larger than 300 KB`);
+  }
+  console.log(`[check] expected screenshots checked: ${expectedFiles.length}`);
+  if (problems.length > 0) throw new Error(problems.join("; "));
+} finally {
+  await context.close();
+  await browser.close();
+}
+
+console.log(`[capture] wrote ${expectedFiles.length} checked screenshots to ${outputDir}`);
