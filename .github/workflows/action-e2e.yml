@@ -85,6 +85,7 @@ jobs:
 
       - name: Mint a development organization API key
         working-directory: backend
+        timeout-minutes: 2
         run: |
           bun -e '
             import { appendFileSync } from "node:fs";
@@ -96,6 +97,8 @@ jobs:
             const envFile = process.env.GITHUB_ENV;
             if (!envFile) throw new Error("GITHUB_ENV is required");
             appendFileSync(envFile, `USEAGENT_API_KEY=${created.key}\n`);
+            // The database pool keeps the process alive; this one-shot script is done.
+            process.exit(0);
           '
 
       - name: Run the local GitHub Action
