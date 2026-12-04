@@ -446,8 +446,11 @@ async function assertHealthyPage(name) {
     const loginForms = [...document.querySelectorAll("form")]
       // A sign-in form has a password field next to an email field; the Secrets
       // page's add form has a masked value field only, which is not a login.
+      // The sign-in form is a password form whose submit button says sign in;
+      // the Secrets and Settings pages have masked key fields that are not a login.
       .filter((form) => visible(form) && form.querySelector('input[type="password"]')
-        && form.querySelector('input[type="email"], input[name="email"], input[autocomplete="username"]'))
+        && [...form.querySelectorAll('button, input[type="submit"]')]
+          .some((button) => /^(sign in|log in|continue with email)/i.test((button.textContent || button.value || "").trim())))
       .map((form) => form.textContent?.trim() ?? "");
     const alerts = [...document.querySelectorAll('[role="alert"]')]
       .filter(visible)
