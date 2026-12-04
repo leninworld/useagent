@@ -444,7 +444,10 @@ async function assertHealthyPage(name) {
       return style.visibility !== "hidden" && style.display !== "none" && box.width > 0 && box.height > 0;
     };
     const loginForms = [...document.querySelectorAll("form")]
-      .filter((form) => visible(form) && form.querySelector('input[type="password"]'))
+      // A sign-in form has a password field next to an email field; the Secrets
+      // page's add form has a masked value field only, which is not a login.
+      .filter((form) => visible(form) && form.querySelector('input[type="password"]')
+        && form.querySelector('input[type="email"], input[name="email"], input[autocomplete="username"]'))
       .map((form) => form.textContent?.trim() ?? "");
     const alerts = [...document.querySelectorAll('[role="alert"]')]
       .filter(visible)
