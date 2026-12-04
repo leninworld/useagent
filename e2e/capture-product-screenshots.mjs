@@ -462,7 +462,9 @@ async function assertHealthyPage(name, { viewportOnly = false } = {}) {
       .filter(checked)
       .map((element) => element.textContent?.trim() ?? "")
       .filter(Boolean);
+    // Error-coloured text, not error-coloured controls (a red Dismiss button is fine).
     const errorClasses = [...document.querySelectorAll('[class*="text-error"]')]
+      .filter((element) => !element.closest("button, a, [role=button], [role=menuitem]"))
       .filter(checked)
       .map((element) => element.textContent?.trim() ?? "")
       .filter(Boolean);
