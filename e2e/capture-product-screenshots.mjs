@@ -566,7 +566,7 @@ const pages = [
     fullPage: true,
     afterLoad: async () => {
       const required = [
-        ["Recent runs table", page.getByRole("table", { name: "Recent runs" })],
+        ["Recent runs table", page.locator('[aria-label="Recent runs"]').first()],
         ["Fleet by project section", page.getByRole("heading", { name: "Fleet by project", exact: true })],
       ];
       for (const [label, locator] of required) {
