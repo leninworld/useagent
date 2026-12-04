@@ -20,6 +20,10 @@ inputs:
     description: Self-hosted UseAgent origin. Uses the client default when empty.
     required: false
     default: ""
+  timeout-minutes:
+    description: Minutes to wait for the run. Uses the client default of 15 when empty.
+    required: false
+    default: ""
   github-token:
     description: GitHub token used to post the result comment.
     required: false
@@ -61,6 +65,7 @@ runs:
         USEAGENT_ENGINE: ${{ inputs.engine }}
         USEAGENT_MODEL: ${{ inputs.model }}
         USEAGENT_BASE_URL: ${{ inputs.base-url }}
+        USEAGENT_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
         GITHUB_API_URL: ${{ github.api_url }}
         GITHUB_REPOSITORY: ${{ github.repository }}

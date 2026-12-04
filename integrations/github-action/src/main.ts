@@ -1,5 +1,9 @@
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
-import { createFleetClient } from "@useagent/agent-client/fleet";
+import {
+  createFleetClient,
+  type DispatchedRun,
+  type SettledRun,
+} from "@useagent/agent-client/fleet";
 import {
   actionShouldFail,
   commentBody,
@@ -20,6 +24,21 @@ function optional(value: string | undefined): string | undefined {
   return value?.trim() || undefined;
 }
 
+function timeoutMs(value: string | undefined): number | undefined {
+  const input = optional(value);
+  if (input === undefined) return undefined;
+  const minutes = Number(input);
+  const milliseconds = minutes * 60_000;
+  if (!Number.isFinite(minutes) || minutes <= 0 || !Number.isFinite(milliseconds)) {
+    throw new Error("timeout-minutes must be a positive number.");
+  }
+  return milliseconds;
+}
+
+function reason(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 function eventPayload(env: Env): unknown | null {
   const path = env.GITHUB_EVENT_PATH;
   if (!path || !existsSync(path)) {
@@ -34,12 +53,9 @@ function eventPayload(env: Env): unknown | null {
   }
 }
 
-function writeOutputs(env: Env, values: { runId: string; status: string; url: string }): void {
+function writeOutputs(env: Env, values: Readonly<Record<string, string>>): void {
   const path = required(env, "GITHUB_OUTPUT");
-  appendFileSync(
-    path,
-    `run-id=${githubOutputValue(values.runId)}\nstatus=${githubOutputValue(values.status)}\nurl=${githubOutputValue(values.url)}\n`,
-  );
+  appendFileSync(path, Object.entries(values).map(([name, value]) => githubOutputValue(name, value)).join(""));
 }
 
 async function postComment(env: Env, issueNumber: number, body: string): Promise<void> {
@@ -63,6 +79,7 @@ async function postComment(env: Env, issueNumber: number, body: string): Promise
 export async function run(env: Env = process.env): Promise<void> {
   const apiKey = required(env, "USEAGENT_API_KEY");
   const prompt = promptForRun(required(env, "USEAGENT_PROMPT"));
+  const settleTimeoutMs = timeoutMs(env.USEAGENT_TIMEOUT_MINUTES);
   const payload = eventPayload(env);
   const eventName = env.GITHUB_EVENT_NAME?.trim() ?? "";
   const issueNumber = payload === null ? null : commentNumberForEvent(eventName, payload);
@@ -74,19 +91,53 @@ export async function run(env: Env = process.env): Promise<void> {
     apiKey,
     baseUrl: optional(env.USEAGENT_BASE_URL),
   });
-  const dispatched = await client.dispatch({
-    prompt,
-    engine: optional(env.USEAGENT_ENGINE),
-    model: optional(env.USEAGENT_MODEL),
-  });
+  let dispatched: DispatchedRun;
+  try {
+    dispatched = await client.dispatch({
+      prompt,
+      engine: optional(env.USEAGENT_ENGINE),
+      model: optional(env.USEAGENT_MODEL),
+    });
+  } catch (error) {
+    if (issueNumber !== null && optional(env.GITHUB_TOKEN)) {
+      try {
+        await postComment(
+          env,
+          issueNumber,
+          `UseAgent run could not be started.\n\nReason: ${reason(error)}`,
+        );
+      } catch (commentError) {
+        console.error(`Could not post the GitHub comment: ${reason(commentError)}`);
+      }
+    }
+    console.error(`UseAgent run could not be started: ${reason(error)}`);
+    process.exitCode = 1;
+    return;
+  }
   console.log(`Started UseAgent run ${dispatched.runId}.`);
+  writeOutputs(env, { "run-id": dispatched.runId, url: dispatched.url });
 
-  const settled = await client.awaitSettled(dispatched.runId);
-  writeOutputs(env, {
-    runId: settled.runId,
-    status: settled.status,
-    url: settled.url,
-  });
+  let settled: SettledRun;
+  try {
+    settled = await client.awaitSettled(dispatched.runId, { timeoutMs: settleTimeoutMs });
+  } catch (error) {
+    writeOutputs(env, { status: "unknown" });
+    if (issueNumber !== null) {
+      try {
+        await postComment(
+          env,
+          issueNumber,
+          `UseAgent run result could not be confirmed.\n\nReason: ${reason(error)}\n\nThe run may still be going.\n\nThread: ${dispatched.url}`,
+        );
+      } catch (commentError) {
+        console.error(`Could not post the GitHub comment: ${reason(commentError)}`);
+      }
+    }
+    console.error(`UseAgent run result could not be confirmed: ${reason(error)}`);
+    process.exitCode = 1;
+    return;
+  }
+  writeOutputs(env, { status: settled.status });
 
   let commentFailed = false;
   if (issueNumber !== null) {
@@ -95,7 +146,7 @@ export async function run(env: Env = process.env): Promise<void> {
       console.log(`Posted the UseAgent result on GitHub issue or pull request ${issueNumber}.`);
     } catch (error) {
       commentFailed = true;
-      console.error(`Could not post the GitHub comment: ${error instanceof Error ? error.message : String(error)}`);
+      console.error(`Could not post the GitHub comment: ${reason(error)}`);
     }
   }
 
@@ -106,7 +157,7 @@ if (import.meta.main) {
   try {
     await run();
   } catch (error) {
-    console.error(`UseAgent action failed: ${error instanceof Error ? error.message : String(error)}`);
+    console.error(`UseAgent action failed: ${reason(error)}`);
     process.exitCode = 1;
   }
 }

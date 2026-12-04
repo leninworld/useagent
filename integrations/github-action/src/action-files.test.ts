@@ -20,6 +20,7 @@ test("action metadata pins Bun, installs its lockfile, and passes inputs through
   expect(action).toContain("run: bun install --frozen-lockfile");
   expect(action).toContain("USEAGENT_API_KEY: ${{ inputs.api-key }}");
   expect(action).toContain("USEAGENT_PROMPT: ${{ inputs.prompt }}");
+  expect(action).toContain("USEAGENT_TIMEOUT_MINUTES: ${{ inputs.timeout-minutes }}");
   expect(action).toContain("GITHUB_EVENT_PATH: ${{ github.event_path }}");
 
   for (const line of action.split("\n").filter((value) => value.trimStart().startsWith("run:"))) {
@@ -41,11 +42,22 @@ test("package and documented files exist", () => {
   expect(readme).toContain("**Create key**");
   expect(readme).toContain("It is not shown again.");
   expect(readme).toContain("useagenthq/useagent/integrations/github-action@main");
+  expect(readme).toContain("An empty value uses the client default of 15 minutes.");
+  expect(readme).toContain("does not pass the `USEAGENT_API_KEY` secret");
+  expect(readme).toContain("gives `GITHUB_TOKEN` read-only access");
+  expect(readme).toContain("A `pull_request_target` workflow");
+  expect(readme).toContain("copies untrusted issue text into `prompt`");
+  expect(readme).toContain("only people with triage access or greater can add labels");
+  expect(readme).toContain("any `@mentions` in it notify those people");
+  expect(readme).toContain("does not rewrite the agent's text");
+  expect(readme).toContain("stays on `PATH` for later steps in the same job");
+  expect(readme).toContain("A timed-out run keeps going in UseAgent");
   const labeledExample = readRequired("examples/issue-labeled.yml");
   expect(labeledExample).toContain("github.event.label.name == 'agent'");
   expect(labeledExample).toContain("useagenthq/useagent/integrations/github-action@main");
   const commentExample = readRequired("examples/issue-comment.yml");
-  expect(commentExample).toContain("startsWith(github.event.comment.body, '/useagent')");
+  expect(commentExample).toContain("startsWith(github.event.comment.body, '/useagent ')");
+  expect(commentExample).not.toContain("startsWith(github.event.comment.body, '/useagent')");
   expect(commentExample).toContain('"OWNER", "MEMBER", "COLLABORATOR"');
   expect(commentExample).toContain("useagenthq/useagent/integrations/github-action@main");
 });

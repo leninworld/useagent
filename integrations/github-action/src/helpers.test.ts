@@ -39,13 +39,13 @@ describe("commentNumberForEvent", () => {
 });
 
 describe("promptForRun", () => {
-  test("removes one exact leading command word", () => {
+  test("removes one leading command word without regard to case", () => {
     expect(promptForRun("/useagent fix the typo")).toBe("fix the typo");
     expect(promptForRun("/useagent\nfix the typo")).toBe("fix the typo");
+    expect(promptForRun("/UseAgent fix the typo")).toBe("fix the typo");
   });
 
-  test("does not remove a different case, prefix, or non-leading command", () => {
-    expect(promptForRun("/UseAgent fix it")).toBe("/UseAgent fix it");
+  test("does not remove a prefix or non-leading command", () => {
     expect(promptForRun("/useagentfix it")).toBe("/useagentfix it");
     expect(promptForRun("please /useagent fix it")).toBe("please /useagent fix it");
   });
@@ -60,8 +60,11 @@ describe("promptForRun", () => {
   });
 });
 
-test("githubOutputValue escapes command separators", () => {
-  expect(githubOutputValue("one%\r\ntwo")).toBe("one%25%0D%0Atwo");
+test("githubOutputValue uses a non-colliding multiline delimiter and keeps values literal", () => {
+  const candidates = ["FIRST", "SECOND"];
+  expect(githubOutputValue("result", "one%\r\nFIRST two", () => candidates.shift()!)).toBe(
+    "result<<SECOND\none%\r\nFIRST two\nSECOND\n",
+  );
 });
 
 test("actionShouldFail covers completed, failed, timed out, and comment failure", () => {
@@ -90,10 +93,23 @@ describe("commentBody", () => {
     );
   });
 
-  test("trims a huge Unicode summary below the GitHub limit and keeps the link", () => {
+  test("measures UTF-16 length and never splits a surrogate pair", () => {
     const body = commentBody("completed", "🧪".repeat(70_000), "https://useagent.test/session/5");
-    expect(Array.from(body).length).toBeLessThan(65_536);
+    expect(body.length).toBeLessThan(65_536);
+    const noteIndex = body.indexOf("\n\nSummary trimmed");
+    const lastUnit = body.charCodeAt(noteIndex - 1);
+    expect(lastUnit >= 0xd800 && lastUnit <= 0xdbff).toBe(false);
     expect(body).toContain("Summary trimmed to fit GitHub's comment limit.");
     expect(body).toEndWith("Thread: https://useagent.test/session/5");
+  });
+
+  test("closes an unbalanced code fence before the trim note", () => {
+    const body = commentBody(
+      "completed",
+      `\`\`\`text\n${"x".repeat(70_000)}`,
+      "https://useagent.test/session/6",
+    );
+    expect(body).toContain("\n```\n\nSummary trimmed to fit GitHub's comment limit.");
+    expect(body.length).toBeLessThan(65_536);
   });
 });

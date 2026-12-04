@@ -10,7 +10,9 @@ This composite action starts one UseAgent run, waits for it to settle, and posts
 4. In the GitHub repository, create an Actions secret named `USEAGENT_API_KEY` with that value.
 5. Copy either `integrations/github-action/examples/issue-labeled.yml` or `integrations/github-action/examples/issue-comment.yml` into the repository's `.github/workflows/` folder.
 
-The comment example accepts commands only from an `OWNER`, `MEMBER`, or `COLLABORATOR`. Keep this `author_association` guard so an untrusted commenter cannot spend the organization's UseAgent credits.
+The comment example accepts commands only from an `OWNER`, `MEMBER`, or `COLLABORATOR`. It requires `/useagent` followed by a space. GitHub evaluates `startsWith()` without regard to case, and the action removes the command word without regard to case, so `/UseAgent fix` sends `fix`. Keep the `author_association` guard so an untrusted commenter cannot spend the organization's UseAgent credits.
+
+For `pull_request` workflows from forks, GitHub does not pass the `USEAGENT_API_KEY` secret and gives `GITHUB_TOKEN` read-only access. The action fails in that situation. A `pull_request_target` workflow, or an `issues` workflow that copies untrusted issue text into `prompt`, can expose that text to the agent. Keep an author or label guard before invoking the action. The label example is safe because only people with triage access or greater can add labels.
 
 ## Use
 
@@ -25,6 +27,8 @@ The action supports `issues`, `issue_comment`, `pull_request`, and `pull_request
 
 The action first runs the repository's package installer for `agent-client`, then installs the action folder from its lockfile. This is required because Bun copies `file:` packages without installing the copied package's own dependencies. A fresh checkout would otherwise be unable to load dependencies such as `@useagent/artifact-workspace`.
 
+The action runs `oven-sh/setup-bun` with Bun 1.3.14. That Bun version stays on `PATH` for later steps in the same job.
+
 The examples use `@main` because no current release tag contains this action folder. When a release does contain it, pin that release tag or, for an immutable reference, a commit SHA instead of `main`.
 
 ## Inputs
@@ -32,10 +36,11 @@ The examples use `@main` because no current release tag contains this action fol
 | Input | Required | Default | Meaning |
 |---|---:|---|---|
 | `api-key` | Yes | | UseAgent workspace API key. |
-| `prompt` | Yes | | Run prompt. One exact leading `/useagent` command word is removed. An empty result is rejected before a run starts. |
+| `prompt` | Yes | | Run prompt. One leading `/useagent` command word is removed without regard to case when whitespace or the end follows it. An empty result is rejected before a run starts. |
 | `engine` | No | Workspace default | Agent engine. |
 | `model` | No | Workspace default | Model. |
 | `base-url` | No | Hosted UseAgent origin | Origin for a self-hosted UseAgent server, such as `https://useagent.example.com`. An empty value uses the default owned by `@useagent/agent-client`. |
+| `timeout-minutes` | No | 15 | Positive number of minutes to wait for the result. An empty value uses the client default of 15 minutes. |
 | `github-token` | No | `${{ github.token }}` | Token used to create the issue or pull request comment. |
 
 ## Outputs
@@ -43,14 +48,14 @@ The examples use `@main` because no current release tag contains this action fol
 | Output | Meaning |
 |---|---|
 | `run-id` | UseAgent run ID. |
-| `status` | `completed`, `failed`, or `timeout`. |
+| `status` | `completed`, `failed`, `timeout`, or `unknown` when polling failed. |
 | `url` | Link to the UseAgent thread. |
 
 ## Result comment
 
-The comment contains one status line, the run summary, and a `Thread:` link. It says plainly when no summary was returned. A very large summary is shortened with a note so the full comment stays below GitHub's 65,536-character limit.
+The comment contains one status line, the run summary, and a `Thread:` link. The summary is posted as returned, so any `@mentions` in it notify those people. The action does not rewrite the agent's text. It says plainly when no summary was returned. A very large summary is shortened with a note so the full comment stays below GitHub's 65,536 UTF-16 code unit limit. If trimming leaves an open code fence, the action closes it before the note.
 
-The step fails after posting when the run fails or does not finish in time. A failed GitHub comment request also fails the step.
+The step fails after posting when the run fails or does not finish in time. A timed-out run keeps going in UseAgent, and the comment links its thread. If a poll request fails, the action writes `unknown`, comments that the result could not be confirmed, links the thread, says the run may still be going, and fails. If dispatch fails and an issue or pull request can be identified, the action posts that the run could not be started and includes the reason. Prompt and API key validation still stop before any request. A failed GitHub comment request also fails the step.
 
 ## Scope
 

@@ -10,12 +10,14 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 interface Scenario {
-  readonly status?: "completed" | "failed";
+  readonly status?: "completed" | "failed" | "running";
   readonly summary?: string | null;
   readonly eventName?: string;
   readonly event?: unknown;
   readonly eventPath?: string;
   readonly commentStatus?: number;
+  readonly dispatchStatus?: number;
+  readonly pollStatus?: number;
   readonly prompt?: string;
   readonly extraEnv?: Record<string, string>;
 }
@@ -36,7 +38,7 @@ afterEach(() => {
   for (const path of tempDirs.splice(0)) rmSync(path, { recursive: true, force: true });
 });
 
-function runRow(status: "completed" | "failed", summary: string | null): Record<string, unknown> {
+function runRow(status: "completed" | "failed" | "running", summary: string | null): Record<string, unknown> {
   return {
     id: "run_37",
     org_id: "org-1",
@@ -98,10 +100,20 @@ async function runAction(scenario: Scenario = {}): Promise<ActionResult> {
         authorization: request.headers.get("authorization"),
       });
       if (url.pathname === "/api/runs" && request.method === "POST") {
-        return Response.json({ id: "run_37", status: "queued" }, { status: 201 });
+        return Response.json(
+          scenario.dispatchStatus && scenario.dispatchStatus >= 400
+            ? { message: "dispatch failed" }
+            : { id: "run_37", status: "queued" },
+          { status: scenario.dispatchStatus ?? 201 },
+        );
       }
       if (url.pathname === "/api/runs/run_37" && url.search === "?thread=1") {
-        return Response.json({ thread: [runRow(status, summary)] });
+        return Response.json(
+          scenario.pollStatus && scenario.pollStatus >= 400
+            ? { message: "poll failed" }
+            : { thread: [runRow(status, summary)] },
+          { status: scenario.pollStatus ?? 200 },
+        );
       }
       if (url.pathname === "/repos/useagenthq/useagent/issues/37/comments") {
         return Response.json(
@@ -160,14 +172,31 @@ async function runAction(scenario: Scenario = {}): Promise<ActionResult> {
   }
 }
 
+function outputValues(output: string): Record<string, string> {
+  const values: Record<string, string> = {};
+  const lines = output.split("\n");
+  for (let index = 0; index < lines.length && lines[index];) {
+    const match = /^(run-id|status|url)<<(.+)$/.exec(lines[index]!);
+    expect(match).not.toBeNull();
+    const [, name, delimiter] = match!;
+    const end = lines.indexOf(delimiter!, index + 1);
+    expect(end).toBeGreaterThan(index);
+    values[name!] = lines.slice(index + 1, end).join("\n");
+    index = end + 1;
+  }
+  return values;
+}
+
 describe("GitHub Action entry point", () => {
   test("completed run posts the expected comment and outputs", async () => {
     const result = await runAction();
 
     expect(result.exitCode).toBe(0);
-    expect(result.output).toBe(
-      `run-id=run_37\nstatus=completed\nurl=${result.baseUrl}/session/run_37\n`,
-    );
+    expect(outputValues(result.output)).toEqual({
+      "run-id": "run_37",
+      url: `${result.baseUrl}/session/run_37`,
+      status: "completed",
+    });
     expect(result.requests[0]).toMatchObject({
       path: "/api/runs",
       method: "POST",
@@ -188,7 +217,7 @@ describe("GitHub Action entry point", () => {
     const result = await runAction({ status: "failed", summary: null });
 
     expect(result.exitCode).toBe(1);
-    expect(result.output).toContain("status=failed");
+    expect(outputValues(result.output).status).toBe("failed");
     expect((result.requests[2]!.body as { body: string }).body).toContain(
       "UseAgent run failed.\n\nNo summary was returned.",
     );
@@ -235,6 +264,51 @@ describe("GitHub Action entry point", () => {
     );
   });
 
+  test("a failed poll keeps the dispatched outputs, reports unknown, and comments", async () => {
+    const result = await runAction({ pollStatus: 503 });
+
+    expect(result.exitCode).toBe(1);
+    expect(outputValues(result.output)).toEqual({
+      "run-id": "run_37",
+      url: `${result.baseUrl}/session/run_37`,
+      status: "unknown",
+    });
+    expect((result.requests[2]!.body as { body: string }).body).toBe(
+      `UseAgent run result could not be confirmed.\n\nReason: GET /api/runs/run_37?thread=1 -> HTTP 503\n\nThe run may still be going.\n\nThread: ${result.baseUrl}/session/run_37`,
+    );
+  });
+
+  test("a failed dispatch posts that the run could not be started", async () => {
+    const result = await runAction({ dispatchStatus: 503 });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.output).toBe("");
+    expect(result.requests).toHaveLength(2);
+    expect((result.requests[1]!.body as { body: string }).body).toBe(
+      "UseAgent run could not be started.\n\nReason: POST /api/runs -> HTTP 503",
+    );
+  });
+
+  test("timeout-minutes controls how long awaitSettled waits", async () => {
+    const result = await runAction({
+      status: "running",
+      extraEnv: { USEAGENT_TIMEOUT_MINUTES: "0.000001" },
+    });
+
+    expect(result.exitCode).toBe(1);
+    expect(outputValues(result.output).status).toBe("timeout");
+  });
+
+  test("invalid timeout-minutes fails before dispatch", async () => {
+    const result = await runAction({ extraEnv: { USEAGENT_TIMEOUT_MINUTES: "zero" } });
+
+    expect(result.exitCode).toBe(1);
+    expect(result.requests).toHaveLength(0);
+    expect(result.stderr).toContain(
+      "UseAgent action failed: timeout-minutes must be a positive number.",
+    );
+  });
+
   test("empty prompt fails before dispatch", async () => {
     const result = await runAction({ prompt: "/useagent   " });
 
@@ -259,11 +333,11 @@ describe("GitHub Action entry point", () => {
     expect(result.stderr).toContain("UseAgent action failed: USEAGENT_API_KEY is required.");
   });
 
-  test("missing output path fails after settling and before commenting", async () => {
+  test("missing output path fails immediately after dispatch", async () => {
     const result = await runAction({ extraEnv: { GITHUB_OUTPUT: "" } });
 
     expect(result.exitCode).toBe(1);
-    expect(result.requests).toHaveLength(2);
+    expect(result.requests).toHaveLength(1);
     expect(result.stderr).toContain("UseAgent action failed: GITHUB_OUTPUT is required.");
   });
 
