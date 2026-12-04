@@ -73,3 +73,6 @@ so later pull requests pass without asking again. The bot matches commits to peo
 their GitHub account, so commit with an email address that is on your GitHub profile.
 It reads only the first 30 comments on a pull request; on a longer thread, ask a maintainer
 to record your signature.
+
+After a pull request merges, a maintainer comments `@all-contributors please add @<login> for <types>` on the pull request.
+For docs, design, testing reports and bug reports, a maintainer can use the same comment on the pull request or issue; the bot opens the README change.
