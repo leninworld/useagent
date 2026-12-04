@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import {
   actionShouldFail,
+  actionOutputValue,
   commentBody,
   commentNumberForEvent,
-  githubOutputValue,
   promptForRun,
 } from "./helpers";
 
@@ -60,9 +60,9 @@ describe("promptForRun", () => {
   });
 });
 
-test("githubOutputValue uses a non-colliding multiline delimiter and keeps values literal", () => {
+test("actionOutputValue uses a non-colliding multiline delimiter and keeps values literal", () => {
   const candidates = ["FIRST", "SECOND"];
-  expect(githubOutputValue("result", "one%\r\nFIRST two", () => candidates.shift()!)).toBe(
+  expect(actionOutputValue("result", "one%\r\nFIRST two", () => candidates.shift()!)).toBe(
     "result<<SECOND\none%\r\nFIRST two\nSECOND\n",
   );
 });
@@ -83,8 +83,16 @@ describe("commentBody", () => {
       "UseAgent run failed.",
     );
     expect(commentBody("timeout", "Still working.", "https://useagent.test/session/3")).toContain(
-      "UseAgent run did not finish in time.",
+      "The run is still going in UseAgent. Follow the thread for the result.",
     );
+  });
+
+  test("timeout without a partial summary omits the no-summary claim", () => {
+    const body = commentBody("timeout", "", "https://useagent.test/session/timeout");
+    expect(body).toBe(
+      "The run is still going in UseAgent. Follow the thread for the result.\n\nThread: https://useagent.test/session/timeout",
+    );
+    expect(body).not.toContain("No summary was returned.");
   });
 
   test("states plainly that no summary was returned", () => {
@@ -111,5 +119,32 @@ describe("commentBody", () => {
     );
     expect(body).toContain("\n```\n\nSummary trimmed to fit GitHub's comment limit.");
     expect(body.length).toBeLessThan(65_536);
+  });
+
+  test("does not count an inline triple backtick as a fence opener", () => {
+    const body = commentBody(
+      "completed",
+      `text with inline \`\`\` marker\n${"x".repeat(70_000)}`,
+      "https://useagent.test/session/inline",
+    );
+    expect(body).not.toContain("\n```\n\nSummary trimmed");
+  });
+
+  test("closes a four-backtick fence with four backticks", () => {
+    const body = commentBody(
+      "completed",
+      `\`\`\`\`text\n${"x".repeat(70_000)}`,
+      "https://useagent.test/session/four",
+    );
+    expect(body).toContain("\n````\n\nSummary trimmed to fit GitHub's comment limit.");
+  });
+
+  test("closes a tilde fence with a matching tilde fence", () => {
+    const body = commentBody(
+      "completed",
+      `~~~text\n${"x".repeat(70_000)}`,
+      "https://useagent.test/session/tilde",
+    );
+    expect(body).toContain("\n~~~\n\nSummary trimmed to fit GitHub's comment limit.");
   });
 });

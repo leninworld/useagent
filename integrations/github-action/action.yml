@@ -34,7 +34,7 @@ outputs:
     description: UseAgent run ID.
     value: ${{ steps.run.outputs.run-id }}
   status:
-    description: Final run status.
+    description: completed, failed, timeout, unknown, or not-started.
     value: ${{ steps.run.outputs.status }}
   url:
     description: Link to the UseAgent thread.

@@ -1,7 +1,7 @@
 import type { SettledStatus } from "@useagent/agent-client/fleet";
 import { randomUUID } from "node:crypto";
 
-export const GITHUB_COMMENT_LIMIT = 65_536;
+export const COMMENT_LIMIT = 65_536;
 
 type JsonObject = Record<string, unknown>;
 
@@ -39,7 +39,7 @@ export function promptForRun(input: string): string {
 }
 
 /** Render a GitHub output with a random delimiter that cannot end the value early. */
-export function githubOutputValue(
+export function actionOutputValue(
   name: string,
   value: string,
   delimiterCandidate: () => string = () => `useagent_${randomUUID()}`,
@@ -56,7 +56,7 @@ export function actionShouldFail(status: SettledStatus, commentFailed: boolean):
 function statusLine(status: SettledStatus): string {
   if (status === "completed") return "UseAgent run completed.";
   if (status === "failed") return "UseAgent run failed.";
-  return "UseAgent run did not finish in time.";
+  return "The run is still going in UseAgent. Follow the thread for the result.";
 }
 
 function takeCodeUnits(value: string, count: number): string {
@@ -67,21 +67,36 @@ function takeCodeUnits(value: string, count: number): string {
 }
 
 function closesFence(value: string): string {
-  const fences = value.match(/```/g)?.length ?? 0;
-  return fences % 2 === 1 ? "\n```" : "";
+  let open: { character: "`" | "~"; length: number } | null = null;
+  for (const line of value.split("\n")) {
+    if (open) {
+      const escaped = open.character === "`" ? "`" : "~";
+      const closing = new RegExp(`^ {0,3}${escaped}{${open.length},}[ \\t]*$`);
+      if (closing.test(line)) open = null;
+      continue;
+    }
+
+    const match = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!match) continue;
+    const marker = match[1]!;
+    if (marker[0] === "`" && match[2]!.includes("`")) continue;
+    open = { character: marker[0] as "`" | "~", length: marker.length };
+  }
+  return open ? `\n${open.character.repeat(open.length)}` : "";
 }
 
 /** Render one bounded comment. The trim note is part of the same limit. */
 export function commentBody(status: SettledStatus, summary: string, url: string): string {
-  const answer = summary.trim() || "No summary was returned.";
-  const prefix = `${statusLine(status)}\n\n${answer}`;
+  const trimmedSummary = summary.trim();
+  const answer = trimmedSummary || (status === "timeout" ? "" : "No summary was returned.");
+  const prefix = answer ? `${statusLine(status)}\n\n${answer}` : statusLine(status);
   const suffix = `\n\nThread: ${url}`;
   const full = prefix + suffix;
-  if (full.length < GITHUB_COMMENT_LIMIT) return full;
+  if (full.length < COMMENT_LIMIT) return full;
 
   const note = "\n\nSummary trimmed to fit GitHub's comment limit.";
   const heading = `${statusLine(status)}\n\n`;
-  const room = GITHUB_COMMENT_LIMIT - 1 - (heading + note + suffix).length;
+  const room = COMMENT_LIMIT - 1 - (heading + note + suffix).length;
   let trimmed = takeCodeUnits(answer, room);
   let fence = closesFence(trimmed);
   if (fence) {

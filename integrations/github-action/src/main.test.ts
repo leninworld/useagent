@@ -8,6 +8,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { AgentClientError, type DispatchedRun, type SettledRun } from "@useagent/agent-client";
+import { awaitRunSettled, dispatchRun } from "./main";
 
 interface Scenario {
   readonly status?: "completed" | "failed" | "running";
@@ -18,6 +20,7 @@ interface Scenario {
   readonly commentStatus?: number;
   readonly dispatchStatus?: number;
   readonly pollStatus?: number;
+  readonly pollStatuses?: number[];
   readonly prompt?: string;
   readonly extraEnv?: Record<string, string>;
 }
@@ -27,7 +30,13 @@ interface ActionResult {
   readonly stdout: string;
   readonly stderr: string;
   readonly output: string;
-  readonly requests: Array<{ path: string; method: string; body: unknown; authorization: string | null }>;
+  readonly requests: Array<{
+    path: string;
+    method: string;
+    body: unknown;
+    authorization: string | null;
+    idempotencyKey: string | null;
+  }>;
   readonly baseUrl: string;
 }
 
@@ -98,6 +107,7 @@ async function runAction(scenario: Scenario = {}): Promise<ActionResult> {
         method: request.method,
         body,
         authorization: request.headers.get("authorization"),
+        idempotencyKey: request.headers.get("idempotency-key"),
       });
       if (url.pathname === "/api/runs" && request.method === "POST") {
         return Response.json(
@@ -108,11 +118,12 @@ async function runAction(scenario: Scenario = {}): Promise<ActionResult> {
         );
       }
       if (url.pathname === "/api/runs/run_37" && url.search === "?thread=1") {
+        const pollStatus = scenario.pollStatuses?.shift() ?? scenario.pollStatus ?? 200;
         return Response.json(
-          scenario.pollStatus && scenario.pollStatus >= 400
+          pollStatus >= 400
             ? { message: "poll failed" }
             : { thread: [runRow(status, summary)] },
-          { status: scenario.pollStatus ?? 200 },
+          { status: pollStatus },
         );
       }
       if (url.pathname === "/repos/useagenthq/useagent/issues/37/comments") {
@@ -148,6 +159,9 @@ async function runAction(scenario: Scenario = {}): Promise<ActionResult> {
       GITHUB_TOKEN: "github_test_token",
       GITHUB_API_URL: server.url.origin,
       GITHUB_REPOSITORY: "useagenthq/useagent",
+      GITHUB_RUN_ID: "12345",
+      GITHUB_RUN_ATTEMPT: "2",
+      GITHUB_JOB: "agent",
       GITHUB_EVENT_NAME: scenario.eventName ?? "issues",
       GITHUB_EVENT_PATH: eventPath,
       GITHUB_OUTPUT: outputPath,
@@ -202,6 +216,7 @@ describe("GitHub Action entry point", () => {
       method: "POST",
       body: { prompt: "fix the typo", engine: "codex", model: "openai/gpt-5.6" },
       authorization: "Bearer uak_test_secret",
+      idempotencyKey: "action:useagenthq/useagent:12345:2:agent:a730d0832c44caa5",
     });
     expect(result.requests[2]).toMatchObject({
       path: "/repos/useagenthq/useagent/issues/37/comments",
@@ -264,8 +279,16 @@ describe("GitHub Action entry point", () => {
     );
   });
 
-  test("a failed poll keeps the dispatched outputs, reports unknown, and comments", async () => {
-    const result = await runAction({ pollStatus: 503 });
+  test("one transient poll error retries awaitSettled and completes", async () => {
+    const result = await runAction({ pollStatuses: [503, 200] });
+
+    expect(result.exitCode).toBe(0);
+    expect(outputValues(result.output).status).toBe("completed");
+    expect(result.requests.filter((request) => request.path.includes("?thread=1"))).toHaveLength(2);
+  });
+
+  test("a fourth consecutive transient poll error reports unknown and comments", async () => {
+    const result = await runAction({ pollStatuses: [503, 503, 503, 503] });
 
     expect(result.exitCode).toBe(1);
     expect(outputValues(result.output)).toEqual({
@@ -273,19 +296,20 @@ describe("GitHub Action entry point", () => {
       url: `${result.baseUrl}/session/run_37`,
       status: "unknown",
     });
-    expect((result.requests[2]!.body as { body: string }).body).toBe(
+    expect(result.requests.filter((request) => request.path.includes("?thread=1"))).toHaveLength(4);
+    expect((result.requests[5]!.body as { body: string }).body).toBe(
       `UseAgent run result could not be confirmed.\n\nReason: GET /api/runs/run_37?thread=1 -> HTTP 503\n\nThe run may still be going.\n\nThread: ${result.baseUrl}/session/run_37`,
     );
   });
 
-  test("a failed dispatch posts that the run could not be started", async () => {
+  test("a failed dispatch reports not-started without claiming no run exists", async () => {
     const result = await runAction({ dispatchStatus: 503 });
 
     expect(result.exitCode).toBe(1);
-    expect(result.output).toBe("");
+    expect(outputValues(result.output)).toEqual({ status: "not-started" });
     expect(result.requests).toHaveLength(2);
     expect((result.requests[1]!.body as { body: string }).body).toBe(
-      "UseAgent run could not be started.\n\nReason: POST /api/runs -> HTTP 503",
+      "UseAgent could not confirm that the run started.\n\nReason: POST /api/runs -> HTTP 503",
     );
   });
 
@@ -333,11 +357,11 @@ describe("GitHub Action entry point", () => {
     expect(result.stderr).toContain("UseAgent action failed: USEAGENT_API_KEY is required.");
   });
 
-  test("missing output path fails immediately after dispatch", async () => {
+  test("missing output path fails before dispatch", async () => {
     const result = await runAction({ extraEnv: { GITHUB_OUTPUT: "" } });
 
     expect(result.exitCode).toBe(1);
-    expect(result.requests).toHaveLength(1);
+    expect(result.requests).toHaveLength(0);
     expect(result.stderr).toContain("UseAgent action failed: GITHUB_OUTPUT is required.");
   });
 
@@ -369,4 +393,84 @@ describe("GitHub Action entry point", () => {
     expect(result.exitCode).toBe(0);
     expect(result.requests[0]!.body).toEqual({ prompt: "fix the typo" });
   });
+
+  test("a different prompt in the same workflow run gets its own idempotency key", async () => {
+    const result = await runAction({ prompt: "write the release notes" });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.requests[0]!.idempotencyKey).toBe("action:useagenthq/useagent:12345:2:agent:bfd287360dc8a6ce");
+  });
+
+  test("missing workflow run ID omits the idempotency key", async () => {
+    const result = await runAction({
+      eventName: "push",
+      event: {},
+      extraEnv: { GITHUB_RUN_ID: "", GITHUB_RUN_ATTEMPT: "" },
+    });
+
+    expect(result.exitCode).toBe(0);
+    expect(result.requests[0]!.idempotencyKey).toBeNull();
+  });
+});
+
+test("dispatch retries one network_error with the same idempotency key", async () => {
+  const tasks: unknown[] = [];
+  const accepted: DispatchedRun = { runId: "run_37", status: "queued", url: "https://useagent.test/session/run_37" };
+  const client = {
+    async dispatch(task: unknown): Promise<DispatchedRun> {
+      tasks.push(task);
+      if (tasks.length === 1) throw new AgentClientError("network_error", "response was lost");
+      return accepted;
+    },
+  };
+  const task = { prompt: "fix", idempotencyKey: "owner/repo:123:2" };
+
+  expect(await dispatchRun(client, task)).toEqual(accepted);
+  expect(tasks).toEqual([task, task]);
+});
+
+test("awaitRunSettled keeps one deadline across three transient retries", async () => {
+  let current = 1_000;
+  const timeouts: number[] = [];
+  let calls = 0;
+  const settled: SettledRun = {
+    runId: "run_37",
+    status: "completed",
+    run: null,
+    answer: "done",
+    url: "https://useagent.test/session/run_37",
+  };
+  const client = {
+    async awaitSettled(_runId: string, options?: { timeoutMs?: number }): Promise<SettledRun> {
+      timeouts.push(options?.timeoutMs ?? -1);
+      calls += 1;
+      if (calls <= 3) throw new AgentClientError("network_error", "temporary poll failure");
+      return settled;
+    },
+  };
+
+  const result = await awaitRunSettled(client, "run_37", 1_000, {
+    now: () => current,
+    sleep: async (milliseconds) => { current += milliseconds; },
+  });
+
+  expect(result).toEqual(settled);
+  expect(timeouts).toEqual([1_000, 750, 500, 250]);
+});
+
+test("awaitRunSettled does not retry a 4xx or decode_error", async () => {
+  for (const error of [
+    new AgentClientError("http_error", "HTTP 404", 404),
+    new AgentClientError("decode_error", "bad body"),
+  ]) {
+    let calls = 0;
+    const client = {
+      async awaitSettled(): Promise<SettledRun> {
+        calls += 1;
+        throw error;
+      },
+    };
+    await expect(awaitRunSettled(client, "run_37", 1_000)).rejects.toBe(error);
+    expect(calls).toBe(1);
+  }
 });

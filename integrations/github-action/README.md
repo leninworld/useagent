@@ -10,7 +10,7 @@ This composite action starts one UseAgent run, waits for it to settle, and posts
 4. In the GitHub repository, create an Actions secret named `USEAGENT_API_KEY` with that value.
 5. Copy either `integrations/github-action/examples/issue-labeled.yml` or `integrations/github-action/examples/issue-comment.yml` into the repository's `.github/workflows/` folder.
 
-The comment example accepts commands only from an `OWNER`, `MEMBER`, or `COLLABORATOR`. It requires `/useagent` followed by a space. GitHub evaluates `startsWith()` without regard to case, and the action removes the command word without regard to case, so `/UseAgent fix` sends `fix`. Keep the `author_association` guard so an untrusted commenter cannot spend the organization's UseAgent credits.
+The comment example accepts commands from an `OWNER`, `MEMBER`, or `COLLABORATOR`. GitHub's `COLLABORATOR` association can include read-only collaborators. For stricter control, allow only `OWNER` and `MEMBER`. It requires `/useagent` followed by a space. GitHub evaluates `startsWith()` without regard to case, and the action removes the command word without regard to case, so `/UseAgent fix` sends `fix`. Keep the `author_association` guard so an untrusted commenter cannot spend the organization's UseAgent credits.
 
 For `pull_request` workflows from forks, GitHub does not pass the `USEAGENT_API_KEY` secret and gives `GITHUB_TOKEN` read-only access. The action fails in that situation. A `pull_request_target` workflow, or an `issues` workflow that copies untrusted issue text into `prompt`, can expose that text to the agent. Keep an author or label guard before invoking the action. The label example is safe because only people with triage access or greater can add labels.
 
@@ -48,14 +48,14 @@ The examples use `@main` because no current release tag contains this action fol
 | Output | Meaning |
 |---|---|
 | `run-id` | UseAgent run ID. |
-| `status` | `completed`, `failed`, `timeout`, or `unknown` when polling failed. |
+| `status` | `completed`, `failed`, `timeout`, `unknown`, or `not-started`. `unknown` means polling failed. `not-started` means dispatch did not return a confirmed run. |
 | `url` | Link to the UseAgent thread. |
 
 ## Result comment
 
 The comment contains one status line, the run summary, and a `Thread:` link. The summary is posted as returned, so any `@mentions` in it notify those people. The action does not rewrite the agent's text. It says plainly when no summary was returned. A very large summary is shortened with a note so the full comment stays below GitHub's 65,536 UTF-16 code unit limit. If trimming leaves an open code fence, the action closes it before the note.
 
-The step fails after posting when the run fails or does not finish in time. A timed-out run keeps going in UseAgent, and the comment links its thread. If a poll request fails, the action writes `unknown`, comments that the result could not be confirmed, links the thread, says the run may still be going, and fails. If dispatch fails and an issue or pull request can be identified, the action posts that the run could not be started and includes the reason. Prompt and API key validation still stop before any request. A failed GitHub comment request also fails the step.
+The step fails after posting when the run fails or does not finish in time. A timed-out run keeps going in UseAgent, and the comment tells the reader to follow its thread for the result. If a transient poll request fails, the action retries up to three times within the original timeout. If polling still cannot be confirmed, the action writes `unknown`, links the thread, says the run may still be going, and fails. Dispatch sends an `Idempotency-Key` built from the repository, workflow run ID, run attempt, job, and a hash of the prompt, engine and model, so a retried request does not start a second run, while a re-run of the workflow or a different prompt starts a new one. It retries one network failure with the same key. If dispatch still fails and an issue or pull request can be identified, the action says that it could not confirm that the run started and includes the reason. It writes `not-started`. Prompt, API key, output path, and timeout validation stop before dispatch. A failed GitHub comment request also fails the step.
 
 ## Scope
 

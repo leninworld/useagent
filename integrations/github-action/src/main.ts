@@ -1,18 +1,24 @@
+import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { AgentClientError } from "@useagent/agent-client/api";
 import {
+  DEFAULT_SETTLE_TIMEOUT_MS,
   createFleetClient,
   type DispatchedRun,
+  type FleetClient,
+  type FleetTask,
   type SettledRun,
 } from "@useagent/agent-client/fleet";
 import {
   actionShouldFail,
   commentBody,
   commentNumberForEvent,
-  githubOutputValue,
+  actionOutputValue,
   promptForRun,
 } from "./helpers";
 
 type Env = Record<string, string | undefined>;
+const TRANSIENT_RETRY_DELAY_MS = 250;
 
 function required(env: Env, name: string): string {
   const value = env[name]?.trim();
@@ -55,7 +61,74 @@ function eventPayload(env: Env): unknown | null {
 
 function writeOutputs(env: Env, values: Readonly<Record<string, string>>): void {
   const path = required(env, "GITHUB_OUTPUT");
-  appendFileSync(path, Object.entries(values).map(([name, value]) => githubOutputValue(name, value)).join(""));
+  appendFileSync(path, Object.entries(values).map(([name, value]) => actionOutputValue(name, value)).join(""));
+}
+
+// One key per workflow run attempt, job and task, so a retried POST replays the same
+// run while two action steps (or matrix legs with different prompts) in one workflow
+// run still start their own runs. The `action:` prefix keeps the key out of the
+// namespaces the server reserves for its own keys.
+function idempotencyKey(env: Env, task: Pick<FleetTask, "prompt" | "engine" | "model">): string | undefined {
+  const runId = optional(env.GITHUB_RUN_ID);
+  if (!runId) return undefined;
+  const taskHash = createHash("sha256")
+    .update(JSON.stringify([task.prompt, task.engine ?? "", task.model ?? ""]))
+    .digest("hex")
+    .slice(0, 16);
+  return [
+    "action",
+    required(env, "GITHUB_REPOSITORY"),
+    runId,
+    required(env, "GITHUB_RUN_ATTEMPT"),
+    optional(env.GITHUB_JOB) ?? "",
+    taskHash,
+  ].join(":");
+}
+
+function isTransientPollError(error: unknown): boolean {
+  return error instanceof AgentClientError && (
+    error.code === "network_error" ||
+    (error.code === "http_error" && error.status !== undefined && error.status >= 500)
+  );
+}
+
+export async function dispatchRun(
+  client: Pick<FleetClient, "dispatch">,
+  task: FleetTask,
+): Promise<DispatchedRun> {
+  try {
+    return await client.dispatch(task);
+  } catch (error) {
+    if (!(error instanceof AgentClientError) || error.code !== "network_error") throw error;
+    return client.dispatch(task);
+  }
+}
+
+export async function awaitRunSettled(
+  client: Pick<FleetClient, "awaitSettled">,
+  runId: string,
+  timeout: number | undefined,
+  dependencies: {
+    now?: () => number;
+    sleep?: (milliseconds: number) => Promise<void>;
+  } = {},
+): Promise<SettledRun> {
+  const now = dependencies.now ?? Date.now;
+  const sleep = dependencies.sleep ?? ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
+  const deadline = now() + (timeout ?? DEFAULT_SETTLE_TIMEOUT_MS);
+  let transientErrors = 0;
+
+  for (;;) {
+    try {
+      return await client.awaitSettled(runId, { timeoutMs: Math.max(0, deadline - now()) });
+    } catch (error) {
+      transientErrors += 1;
+      if (!isTransientPollError(error) || transientErrors >= 4) throw error;
+      const remaining = Math.max(0, deadline - now());
+      if (remaining === 0) throw error;
+      await sleep(Math.min(TRANSIENT_RETRY_DELAY_MS, remaining));
+    }
+  }
 }
 
 async function postComment(env: Env, issueNumber: number, body: string): Promise<void> {
@@ -80,6 +153,7 @@ export async function run(env: Env = process.env): Promise<void> {
   const apiKey = required(env, "USEAGENT_API_KEY");
   const prompt = promptForRun(required(env, "USEAGENT_PROMPT"));
   const settleTimeoutMs = timeoutMs(env.USEAGENT_TIMEOUT_MINUTES);
+  required(env, "GITHUB_OUTPUT");
   const payload = eventPayload(env);
   const eventName = env.GITHUB_EVENT_NAME?.trim() ?? "";
   const issueNumber = payload === null ? null : commentNumberForEvent(eventName, payload);
@@ -93,24 +167,22 @@ export async function run(env: Env = process.env): Promise<void> {
   });
   let dispatched: DispatchedRun;
   try {
-    dispatched = await client.dispatch({
-      prompt,
-      engine: optional(env.USEAGENT_ENGINE),
-      model: optional(env.USEAGENT_MODEL),
-    });
+    const task = { prompt, engine: optional(env.USEAGENT_ENGINE), model: optional(env.USEAGENT_MODEL) };
+    dispatched = await dispatchRun(client, { ...task, idempotencyKey: idempotencyKey(env, task) });
   } catch (error) {
+    writeOutputs(env, { status: "not-started" });
     if (issueNumber !== null && optional(env.GITHUB_TOKEN)) {
       try {
         await postComment(
           env,
           issueNumber,
-          `UseAgent run could not be started.\n\nReason: ${reason(error)}`,
+          `UseAgent could not confirm that the run started.\n\nReason: ${reason(error)}`,
         );
       } catch (commentError) {
         console.error(`Could not post the GitHub comment: ${reason(commentError)}`);
       }
     }
-    console.error(`UseAgent run could not be started: ${reason(error)}`);
+    console.error(`UseAgent could not confirm that the run started: ${reason(error)}`);
     process.exitCode = 1;
     return;
   }
@@ -119,7 +191,7 @@ export async function run(env: Env = process.env): Promise<void> {
 
   let settled: SettledRun;
   try {
-    settled = await client.awaitSettled(dispatched.runId, { timeoutMs: settleTimeoutMs });
+    settled = await awaitRunSettled(client, dispatched.runId, settleTimeoutMs);
   } catch (error) {
     writeOutputs(env, { status: "unknown" });
     if (issueNumber !== null) {

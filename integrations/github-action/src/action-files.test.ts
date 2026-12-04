@@ -52,6 +52,10 @@ test("package and documented files exist", () => {
   expect(readme).toContain("does not rewrite the agent's text");
   expect(readme).toContain("stays on `PATH` for later steps in the same job");
   expect(readme).toContain("A timed-out run keeps going in UseAgent");
+  expect(readme).toContain("GitHub's `COLLABORATOR` association can include read-only collaborators.");
+  expect(readme).toContain("For stricter control, allow only `OWNER` and `MEMBER`.");
+  expect(readme).toContain("`not-started`");
+  expect(readRequired("action.yml")).toContain("completed, failed, timeout, unknown, or not-started.");
   const labeledExample = readRequired("examples/issue-labeled.yml");
   expect(labeledExample).toContain("github.event.label.name == 'agent'");
   expect(labeledExample).toContain("useagenthq/useagent/integrations/github-action@main");
