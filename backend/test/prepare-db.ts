@@ -18,11 +18,17 @@
  * (store.ts `ready()`), so they need no step here.
  */
 import postgres from "postgres";
-import { testDatabaseName, testDatabaseUrl } from "./test-database";
+import { isConnectionError } from "../src/db/pg-errors";
+import {
+  postgresConnectionHelp,
+  testDatabaseName,
+  testDatabaseUrl,
+} from "./test-database";
 
 const ADMIN_URL =
   process.env.TEST_ADMIN_URL ?? "postgres://postgres@localhost:5432/postgres";
-const TEST_DB = testDatabaseName(testDatabaseUrl());
+const TEST_URL = testDatabaseUrl();
+const TEST_DB = testDatabaseName(TEST_URL);
 
 async function recreateDatabase(): Promise<void> {
   const admin = postgres(ADMIN_URL, { max: 1 });
@@ -31,10 +37,17 @@ async function recreateDatabase(): Promise<void> {
     await admin`
       SELECT pg_terminate_backend(pid) FROM pg_stat_activity
       WHERE datname = ${TEST_DB} AND pid <> pg_backend_pid()
-    `.catch(() => {});
+    `.catch((error) => {
+      if (isConnectionError(error)) throw error;
+    });
     await admin.unsafe(`DROP DATABASE IF EXISTS ${TEST_DB}`);
     await admin.unsafe(`CREATE DATABASE ${TEST_DB}`);
     console.log(`[test] recreated empty database "${TEST_DB}" (boot migrator builds the schema)`);
+  } catch (error) {
+    if (!isConnectionError(error)) throw error;
+    console.error(postgresConnectionHelp(admin.options.host, admin.options.port));
+    process.exitCode = 1;
+    return;
   } finally {
     await admin.end();
   }

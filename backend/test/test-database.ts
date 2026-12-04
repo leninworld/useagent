@@ -27,3 +27,24 @@ export function testDatabaseName(url: string): string {
   }
   return name;
 }
+
+/** Actionable guidance for a test database that cannot be reached. */
+export function postgresConnectionHelp(hosts: readonly string[], ports: readonly number[]): string {
+  const endpoints = hosts.map((host, index) => {
+    const displayHost = host.includes(":") && !(host.startsWith("[") && host.endsWith("]"))
+      ? `[${host}]`
+      : host;
+    return `${displayHost}:${ports[index]}`;
+  }).join(", ");
+  return [
+    `Backend tests could not reach Postgres at ${endpoints}.`,
+    "Start a local Postgres with pgvector. If you created the useagent-pg container before:",
+    "  docker start useagent-pg",
+    "Otherwise create it:",
+    "  docker run -d --name useagent-pg -p 127.0.0.1:5432:5432 \\",
+    "    -e POSTGRES_HOST_AUTH_METHOD=trust pgvector/pgvector:pg16",
+    "Or point the tests at another Postgres server:",
+    "  TEST_ADMIN_URL     the admin connection that creates the test database",
+    "  TEST_DATABASE_URL  the database the suite runs against",
+  ].join("\n");
+}
