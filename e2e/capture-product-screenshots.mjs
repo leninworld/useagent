@@ -421,7 +421,22 @@ async function waitForHeading(spec) {
   console.log(`[capture] main heading ready: ${spec.heading}`);
 }
 
+async function dismissScriptedEngineNotice(name) {
+  // The dev scripted engine (mock) is not in the frontend engine catalog, so a
+  // thread or bot that uses it shows the provider status notice. Dismiss only
+  // that notice, with its own close button, and say so in the log.
+  const buttons = page.locator('[data-session-ui="provider-status-banner"] button[aria-label^="Dismiss "][aria-label$=" status"]');
+  const count = await buttons.count();
+  for (let index = 0; index < count; index += 1) {
+    const label = await buttons.nth(index).getAttribute("aria-label");
+    await buttons.nth(index).click();
+    console.log(`[capture] ${name}: dismissed the scripted engine notice (${label})`);
+  }
+  if (count > 0) await page.waitForTimeout(400);
+}
+
 async function assertHealthyPage(name) {
+  await dismissScriptedEngineNotice(name);
   const result = await page.evaluate(() => {
     const visible = (element) => {
       const style = getComputedStyle(element);
