@@ -374,6 +374,95 @@ test("the checks catch what they promise", () => {
   expect(missingPathsInDoc("backend/AGENTS.md", "`src/gateway.ts`")).toEqual([]);
 });
 
+const ALL_CONTRIBUTOR_TYPES = new Set([
+  "a11y",
+  "audio",
+  "blog",
+  "bug",
+  "business",
+  "code",
+  "content",
+  "data",
+  "design",
+  "doc",
+  "eventOrganizing",
+  "example",
+  "financial",
+  "fundingFinding",
+  "ideas",
+  "infra",
+  "maintenance",
+  "mentoring",
+  "platform",
+  "plugin",
+  "projectManagement",
+  "promotion",
+  "question",
+  "research",
+  "review",
+  "security",
+  "talk",
+  "test",
+  "tool",
+  "translation",
+  "tutorial",
+  "userTesting",
+  "video",
+]);
+
+interface AllContributor {
+  readonly login: string;
+  readonly name: string;
+  readonly avatar_url: string;
+  readonly profile: string;
+  readonly contributions: string[];
+}
+
+test("the all-contributors file and README wall stay in sync", () => {
+  const configPath = resolve(ROOT, ".all-contributorsrc");
+  const readmePath = resolve(ROOT, "README.md");
+  if (!existsSync(configPath)) throw new Error("[all-contributors] required file is missing: .all-contributorsrc");
+  if (!existsSync(readmePath)) throw new Error("[all-contributors] required file is missing: README.md");
+
+  let config: { contributors?: AllContributor[] };
+  try {
+    config = JSON.parse(readFileSync(configPath, "utf8"));
+  } catch (error) {
+    throw new Error(`[all-contributors] .all-contributorsrc is not valid JSON: ${String(error)}`);
+  }
+
+  expect(Array.isArray(config.contributors)).toBe(true);
+  const contributors = config.contributors ?? [];
+  expect(contributors.length).toBeGreaterThan(0);
+  const logins = contributors.map((contributor) => contributor.login);
+  expect(new Set(logins).size).toBe(logins.length);
+  for (const contributor of contributors) {
+    expect(typeof contributor.login).toBe("string");
+    expect(contributor.login.length).toBeGreaterThan(0);
+    expect(typeof contributor.name).toBe("string");
+    expect(contributor.name.length).toBeGreaterThan(0);
+    expect(typeof contributor.avatar_url).toBe("string");
+    expect(contributor.avatar_url.length).toBeGreaterThan(0);
+    expect(contributor.profile).toBe(`https://github.com/${contributor.login}`);
+    expect(Array.isArray(contributor.contributions)).toBe(true);
+    expect(contributor.contributions.length).toBeGreaterThan(0);
+    expect(contributor.contributions.every((type) => ALL_CONTRIBUTOR_TYPES.has(type))).toBe(true);
+  }
+
+  const readme = readFileSync(readmePath, "utf8");
+  const start = "<!-- ALL-CONTRIBUTORS-LIST:START - Do not remove or modify this section -->";
+  const end = "<!-- ALL-CONTRIBUTORS-LIST:END -->";
+  expect(readme.split(start).length - 1).toBe(1);
+  expect(readme.split(end).length - 1).toBe(1);
+  const startAt = readme.indexOf(start);
+  const endAt = readme.indexOf(end, startAt);
+  expect(startAt).toBeGreaterThanOrEqual(0);
+  expect(endAt).toBeGreaterThan(startAt);
+  const wall = readme.slice(startAt, endAt + end.length);
+  const linkedLogins = [...wall.matchAll(/<a href="https:\/\/github\.com\/([^/"?#]+)">/g)].map((match) => match[1]!);
+  expect([...new Set(linkedLogins)].sort()).toEqual([...new Set(logins)].sort());
+});
+
 test("every path an agent doc or docs-site page cites exists", () => {
   const misses = missingPaths();
   if (misses.length) console.log(`[agent-docs] fix the doc or the path:\n${misses.join("\n")}`);
