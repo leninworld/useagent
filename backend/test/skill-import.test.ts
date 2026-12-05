@@ -30,6 +30,7 @@ interface Fixture {
 
 // Module-scoped so the fetch mock (installed once) always reads the current one.
 let fixture: Fixture;
+const visibilityRequests: string[] = [];
 
 function canonicalDoc(name: string, description: string): string {
   return `---
@@ -95,6 +96,28 @@ function installGithubMock(): void {
         default_branch: "main",
         archived: false,
       })));
+    }
+
+    const repository = /^\/repos\/([^/]+\/[^/]+)$/.exec(p)?.[1];
+    if (repository) {
+      visibilityRequests.push(repository);
+      if (repository === "pub/skills") {
+        return json200({ full_name: "Pub/Skills", private: false, visibility: "public" });
+      }
+      if (repository === "acme/hidden") {
+        return json200({
+          full_name: "acme/hidden",
+          private: true,
+          visibility: "private",
+        });
+      }
+      if (repository === "pub/failing") {
+        return new Response(JSON.stringify({ message: "Server Error" }), { status: 500 });
+      }
+      if (repository === "pub/unreadable") {
+        return json200({ private: false, visibility: "public" });
+      }
+      return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
     }
 
     const contents = /^\/repos\/[^/]+\/[^/]+\/contents\/(.+)$/.exec(p);
@@ -172,6 +195,7 @@ afterAll(() => {
 
 beforeEach(() => {
   fixture = defaultFixture();
+  visibilityRequests.length = 0;
 });
 
 const DEPLOY = ".claude/skills/deploy/SKILL.md";
@@ -202,6 +226,75 @@ describe("GET /api/skills/import/scan", () => {
   test("a malformed repo ref is a 400 before any lookup", async () => {
     const bad = await json<any>(`/api/skills/import/scan?repo=notaref`, { cookies: A.cookies });
     expect(bad.status).toBe(400);
+  });
+
+  test("an unlisted public repository can be scanned and imported", async () => {
+    const publicSkill = "pub/public-skill/SKILL.md";
+    fixture = {
+      defaultBranch: "main",
+      commitSha: "sha-public1",
+      files: {
+        [publicSkill]: { text: canonicalDoc("PublicSkill", "from a public repo") },
+      },
+    };
+    const repo = "pub/skills";
+    const scan = await json<any>(`/api/skills/import/scan?repo=${repo}`, { cookies: A.cookies });
+    expect(scan.status).toBe(200);
+    expect(scan.body.repo).toBe("Pub/Skills");
+    expect(scan.body.candidates.map((candidate: any) => candidate.path)).toEqual([publicSkill]);
+
+    const imported = await json<any>(`/api/skills/import`, {
+      method: "POST",
+      cookies: A.cookies,
+      body: { repo, paths: [publicSkill] },
+    });
+    expect(imported.status).toBe(200);
+    expect(imported.body.repo).toBe("Pub/Skills");
+    expect(imported.body.results[0].action).toBe("created");
+  });
+
+  test("an unlisted private repository is forbidden for scan and import", async () => {
+    const scan = await json<any>(`/api/skills/import/scan?repo=acme/hidden`, {
+      cookies: A.cookies,
+    });
+    expect(scan.status).toBe(403);
+    expect(scan.body.error).toBe("repository is not available to this organization");
+
+    const imported = await json<any>(`/api/skills/import`, {
+      method: "POST",
+      cookies: A.cookies,
+      body: { repo: "acme/hidden", paths: [DEPLOY] },
+    });
+    expect(imported.status).toBe(403);
+    expect(imported.body.error).toBe("repository is not available to this organization");
+  });
+
+  test("a missing unlisted repository is forbidden", async () => {
+    const scan = await json<any>(`/api/skills/import/scan?repo=pub/missing`, {
+      cookies: A.cookies,
+    });
+    expect(scan.status).toBe(403);
+    expect(scan.body.error).toBe("repository is not available to this organization");
+  });
+
+  test("a GitHub failure during the visibility check is a 502", async () => {
+    const scan = await json<any>(`/api/skills/import/scan?repo=pub/failing`, {
+      cookies: A.cookies,
+    });
+    expect(scan.status).toBe(502);
+    expect(scan.body.error).toBe(
+      "GitHub repository visibility read failed for pub/failing: HTTP 500",
+    );
+  });
+
+  test("an unreadable successful visibility response is a 502", async () => {
+    const scan = await json<any>(`/api/skills/import/scan?repo=pub/unreadable`, {
+      cookies: A.cookies,
+    });
+    expect(scan.status).toBe(502);
+    expect(scan.body.error).toBe(
+      "GitHub repository visibility read returned an unreadable response for pub/unreadable",
+    );
   });
 });
 
@@ -277,9 +370,10 @@ describe("POST /api/skills/import — created / updated / unchanged idempotency"
     const noPaths = await json<any>(`/api/skills/import`, {
       method: "POST",
       cookies: A.cookies,
-      body: { repo: "acme/tools", paths: [] },
+      body: { repo: "pub/skills", paths: [] },
     });
     expect(noPaths.status).toBe(400);
+    expect(visibilityRequests).toEqual([]);
     const badRepo = await json<any>(`/api/skills/import`, {
       method: "POST",
       cookies: A.cookies,
@@ -323,5 +417,14 @@ describe("org isolation", () => {
       body: { repo, paths: [P] },
     });
     expect(impB.status).toBe(403);
+  });
+
+  test("an org without a GitHub connection cannot probe a public repository", async () => {
+    const scan = await json<any>(`/api/skills/import/scan?repo=pub/skills`, {
+      cookies: B.cookies,
+    });
+    expect(scan.status).toBe(403);
+    expect(scan.body.error).toBe("repository is not available to this organization");
+    expect(visibilityRequests).toEqual([]);
   });
 });

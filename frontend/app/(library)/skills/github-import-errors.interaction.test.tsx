@@ -12,8 +12,10 @@ const { createRoot } = await import("react-dom/client");
 const { GithubImportSection } = await import("./github-import-section");
 
 const originalFetch = globalThis.fetch;
-let scanResponse: () => Response;
+let scanResponse: () => Response | Promise<Response>;
 let importResponse: () => Response;
+let scanRequests: string[];
+let importRequests: string[];
 let root: ReturnType<typeof createRoot> | null = null;
 let container: HTMLElement | null = null;
 
@@ -38,6 +40,22 @@ async function click(element: HTMLElement) {
   await flush();
 }
 
+async function typePublicRepo(value: string) {
+  const input = container?.querySelector<HTMLInputElement>(
+    'input[placeholder="owner/name or https://github.com/owner/name"]',
+  );
+  if (!input) throw new Error("public repository input not found");
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set?.call(
+      input,
+      value,
+    );
+    input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  });
+  await flush();
+  return input;
+}
+
 async function chooseRepo() {
   await click(button("Choose a repository", container ?? document.body));
   const option = Array.from(document.body.querySelectorAll<HTMLElement>("[cmdk-item]")).find(
@@ -50,13 +68,21 @@ async function chooseRepo() {
 beforeEach(async () => {
   scanResponse = () => new Response("unavailable", { status: 500 });
   importResponse = () => new Response("unavailable", { status: 500 });
+  scanRequests = [];
+  importRequests = [];
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
     if (path === "/api/repos") {
       return Response.json({ repos: [{ full_name: "acme/skills" }] });
     }
-    if (path.startsWith("/api/skills/import/scan?")) return scanResponse();
-    if (path === "/api/skills/import" && init?.method === "POST") return importResponse();
+    if (path.startsWith("/api/skills/import/scan?")) {
+      scanRequests.push(path);
+      return scanResponse();
+    }
+    if (path === "/api/skills/import" && init?.method === "POST") {
+      importRequests.push(String(init.body));
+      return importResponse();
+    }
     return new Response("not found", { status: 404 });
   }) as typeof fetch;
 
@@ -110,6 +136,114 @@ describe("GithubImportSection failures", () => {
 
     expect(container?.textContent).toContain(
       "Could not import the selected skills. Try again in a moment.",
+    );
+  });
+
+  test("imports from the canonical repository returned by the scan", async () => {
+    scanResponse = () =>
+      Response.json({
+        repo: "Pub/Skills",
+        sha: "1234567890",
+        candidates: [
+          {
+            path: ".claude/skills/review/SKILL.md",
+            name: "Review changes",
+            description: "Review a change carefully.",
+            sizeBytes: 120,
+            alreadyImported: false,
+          },
+        ],
+        skipped: [],
+        truncated: false,
+      });
+    await typePublicRepo("github.com/pub/skills");
+    await click(button("Scan repository", container ?? document.body));
+    await click(button("Import selected", container ?? document.body));
+
+    expect(importRequests).toEqual([
+      '{"repo":"Pub/Skills","paths":[".claude/skills/review/SKILL.md"]}',
+    ]);
+  });
+
+  test("pasting a GitHub URL enables scan and uses the normalized repository", async () => {
+    scanResponse = () =>
+      Response.json({
+        repo: "pub/skills",
+        sha: "1234567890",
+        candidates: [],
+        skipped: [],
+        truncated: false,
+      });
+    await typePublicRepo("https://github.com/pub/skills");
+    const scanButton = button("Scan repository", container ?? document.body);
+    expect(scanButton.disabled).toBe(false);
+
+    await click(scanButton);
+
+    expect(scanRequests).toEqual(["/api/skills/import/scan?repo=pub%2Fskills"]);
+  });
+
+  test("an invalid pasted repository shows a hint and keeps scan disabled", async () => {
+    const input = await typePublicRepo("https://gitlab.com/pub/skills");
+
+    expect(input.getAttribute("aria-invalid")).toBe("true");
+    expect(input.getAttribute("aria-describedby")).not.toBeNull();
+    expect(container?.textContent).toContain("Enter owner/name or a github.com link.");
+    expect(button("Scan repository", container ?? document.body).disabled).toBe(true);
+  });
+
+  test("a 403 for a pasted repository names private or unavailable access", async () => {
+    scanResponse = () => new Response("forbidden", { status: 403 });
+    await typePublicRepo("https://github.com/pub/skills");
+    await click(button("Scan repository", container ?? document.body));
+
+    expect(container?.textContent).toContain(
+      "pub/skills is private, or GitHub is not connected for this organization.",
+    );
+  });
+
+  test("drops a scan result when the repository changes before it arrives", async () => {
+    let resolveScan: ((response: Response) => void) | undefined;
+    scanResponse = () =>
+      new Promise<Response>((resolve) => {
+        resolveScan = resolve;
+      });
+    await typePublicRepo("github.com/pub/skills");
+    await click(button("Scan repository", container ?? document.body));
+    await typePublicRepo("github.com/other/skills");
+
+    resolveScan?.(
+      Response.json({
+        repo: "Pub/Skills",
+        sha: "1234567890",
+        candidates: [
+          {
+            path: "skills/stale/SKILL.md",
+            name: "Stale result",
+            description: "Must not be shown.",
+            sizeBytes: 120,
+            alreadyImported: false,
+          },
+        ],
+        skipped: [],
+        truncated: false,
+      }),
+    );
+    await flush();
+
+    expect(container?.textContent).not.toContain("Stale result");
+    expect(container?.textContent).not.toContain("Import selected");
+  });
+
+  test("a network failure for a pasted repository keeps the generic scan error", async () => {
+    scanResponse = () => {
+      throw new Error("network unavailable");
+    };
+    await typePublicRepo("https://github.com/pub/skills");
+    await click(button("Scan repository", container ?? document.body));
+
+    expect(container?.textContent).toContain(
+      "Could not scan pub/skills. Try again in a moment.",
     );
   });
 });
