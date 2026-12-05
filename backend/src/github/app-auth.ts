@@ -122,7 +122,12 @@ async function ghFetch(url: string, init: RequestInit): Promise<Response> {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), FETCH_TIMEOUT_MS);
   try {
-    return await fetch(url, { ...init, signal: ac.signal });
+    const response = await fetch(url, { ...init, signal: ac.signal });
+    const body = await response.arrayBuffer();
+    return new Response(body.byteLength > 0 ? body : null, {
+      status: response.status,
+      headers: response.headers,
+    });
   } finally {
     clearTimeout(timer);
   }

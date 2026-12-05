@@ -121,6 +121,7 @@ async function ghGet(url: string, token: string | null): Promise<Response> {
           : null;
       const resetTime =
         resetDate && !Number.isNaN(resetDate.getTime()) ? resetDate.toISOString() : "a few minutes";
+      await response.body?.cancel().catch(() => {});
       throw new DiscoveryError(
         `GitHub's rate limit for this organization's GitHub connection was reached. Try again after ${resetTime}.`,
         "rate_limited",

@@ -10,9 +10,13 @@ import {
 } from "./app-auth";
 
 const originalFetch = globalThis.fetch;
+const originalSetTimeout = globalThis.setTimeout;
+const originalClearTimeout = globalThis.clearTimeout;
 
 afterEach(() => {
 	globalThis.fetch = originalFetch;
+	globalThis.setTimeout = originalSetTimeout;
+	globalThis.clearTimeout = originalClearTimeout;
 	clearInstallationTokenCache();
 });
 
@@ -94,6 +98,68 @@ describe("GitHub repository installation token permissions", () => {
 });
 
 describe("GitHub App token mint refusals", () => {
+	test("the fetch deadline covers a token response body that stalls", async () => {
+		const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2_048 });
+		const config: GithubAppConfig = {
+			appId: "4689651",
+			privateKey: privateKey.export({ type: "pkcs8", format: "pem" }).toString(),
+			org: null,
+		};
+		const fetchTimer: { callback: (() => void) | null } = { callback: null };
+		const fetchTimerId = 616;
+		globalThis.setTimeout = ((
+			handler: string | ((...args: unknown[]) => void),
+			timeout?: number,
+			...args: unknown[]
+		) => {
+			if (timeout === 8_000) {
+				fetchTimer.callback = () => {
+					if (typeof handler === "function") handler(...args);
+				};
+				return fetchTimerId as unknown as ReturnType<typeof setTimeout>;
+			}
+			return originalSetTimeout(handler as never, timeout, ...args);
+		}) as typeof setTimeout;
+		globalThis.clearTimeout = ((timer: Parameters<typeof clearTimeout>[0]) => {
+			if (timer === fetchTimerId) {
+				fetchTimer.callback = null;
+				return;
+			}
+			originalClearTimeout(timer as never);
+		}) as typeof clearTimeout;
+
+		let headersArrived!: () => void;
+		const responseStarted = new Promise<void>((resolve) => {
+			headersArrived = resolve;
+		});
+		globalThis.fetch = (async (_input, init) => {
+			const response = new Response(
+				new ReadableStream({
+					start(controller) {
+						init?.signal?.addEventListener("abort", () => {
+							controller.error(new Error("token response body aborted"));
+						});
+					},
+				}),
+				{ headers: { "content-type": "application/json" } },
+			);
+			headersArrived();
+			return response;
+		}) as typeof fetch;
+
+		const token = getInstallationTokenForId(123, config);
+		await responseStarted;
+		await Promise.resolve();
+		fetchTimer.callback?.();
+		const result = Promise.race([
+			token,
+			new Promise<never>((_, reject) => {
+				originalSetTimeout(() => reject(new Error("token mint was still pending")), 50);
+			}),
+		]);
+		await expect(result).rejects.toThrow("token response body aborted");
+	});
+
 	test("a 422 on a publication mint names the permissions the App lacks", async () => {
 		const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2_048 });
 		const config: GithubAppConfig = {
