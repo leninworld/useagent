@@ -1,6 +1,6 @@
 import { Hono } from "hono";
-import { DiscoveryError, parseRepoRef } from "../github/discovery";
-import { resolveGithubRepositoryAccess } from "../github/auth";
+import { DiscoveryError, isPublicRepo, parseRepoRef } from "../github/discovery";
+import { resolveGithubRepositoryAccess, type GithubRepositoryAccess } from "../github/auth";
 import { isKnownRepo } from "../github/repos";
 import type { AppEnv } from "../http";
 import { orgScope } from "../middleware/org";
@@ -11,7 +11,8 @@ import { importSkills, scanSkillCandidates } from "./import";
 // at /api/skills/import, org-scoped like the rest of the skills surface. The
 // GitHub credential stays server-side; a bad ref / unconfigured backend is a 400
 // (client's problem) and a GitHub failure is a 502 (upstream), so the caller can
-// tell "you asked wrong" from "GitHub is down".
+// tell "you asked wrong" from "GitHub is down". A repository is accepted when it
+// is in the org's listing or GitHub says it is public; anything else is a 403.
 // ---------------------------------------------------------------------------
 
 export const skillImportRoutes = new Hono<AppEnv>();
@@ -24,6 +25,24 @@ function discoveryErrorStatus(e: DiscoveryError): 400 | 502 {
   return e.kind === "upstream" ? 502 : 400;
 }
 
+/** Resolve the request's one org-scoped credential and admit either a listed
+ * repository or an unlisted repository GitHub confirms is public. */
+async function resolveImportAccess(
+  repo: string,
+  orgId: string,
+): Promise<GithubRepositoryAccess | null> {
+  const known = await isKnownRepo(repo, orgId);
+  if (known) return resolveGithubRepositoryAccess(orgId);
+
+  let access: GithubRepositoryAccess;
+  try {
+    access = await resolveGithubRepositoryAccess(orgId);
+  } catch {
+    return null;
+  }
+  return (await isPublicRepo(repo, access)) ? access : null;
+}
+
 // GET /api/skills/import/scan?repo=owner/name — the SKILL.md files the repo
 // offers, each tagged with whether this org already imported it.
 skillImportRoutes.get("/scan", async (c) => {
@@ -31,11 +50,11 @@ skillImportRoutes.get("/scan", async (c) => {
   if (!parseRepoRef(repo)) {
     return c.json({ error: "repo query param must be owner/name" }, 400);
   }
-  if (!(await isKnownRepo(repo, c.get("orgId")))) {
-    return c.json({ error: "repository is not available to this organization" }, 403);
-  }
   try {
-    const access = await resolveGithubRepositoryAccess(c.get("orgId"));
+    const access = await resolveImportAccess(repo, c.get("orgId"));
+    if (!access) {
+      return c.json({ error: "repository is not available to this organization" }, 403);
+    }
     return c.json(await scanSkillCandidates(c.get("orgId"), repo, access));
   } catch (e) {
     if (e instanceof DiscoveryError) return c.json({ error: e.message }, discoveryErrorStatus(e));
@@ -58,7 +77,14 @@ skillImportRoutes.post("/", async (c) => {
   if (!parseRepoRef(repo)) {
     return c.json({ error: "repo must be owner/name" }, 400);
   }
-  if (!(await isKnownRepo(repo, c.get("orgId")))) {
+  let access: GithubRepositoryAccess | null;
+  try {
+    access = await resolveImportAccess(repo, c.get("orgId"));
+  } catch (e) {
+    if (e instanceof DiscoveryError) return c.json({ error: e.message }, discoveryErrorStatus(e));
+    throw e;
+  }
+  if (!access) {
     return c.json({ error: "repository is not available to this organization" }, 403);
   }
   const paths = Array.isArray(body.paths)
@@ -69,7 +95,6 @@ skillImportRoutes.post("/", async (c) => {
   }
 
   try {
-    const access = await resolveGithubRepositoryAccess(c.get("orgId"));
     return c.json(await importSkills(c.get("orgId"), repo, paths, access));
   } catch (e) {
     if (e instanceof DiscoveryError) return c.json({ error: e.message }, discoveryErrorStatus(e));

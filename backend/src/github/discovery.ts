@@ -106,6 +106,35 @@ async function ghGet(url: string, token: string | null): Promise<Response> {
   }
 }
 
+/** Check whether an exact repository is publicly visible using this org's
+ * GitHub credential. Private, internal, and missing repositories fail closed. */
+export async function isPublicRepo(repo: string, access: GithubRepositoryAccess): Promise<boolean> {
+  const ref = parseRepoRef(repo);
+  if (!ref) throw new DiscoveryError(`invalid repo ref "${repo}"`, "bad_request");
+
+  const res = await ghGet(`${GITHUB_API}/repos/${ref.owner}/${ref.name}`, access.token);
+  if (res.status === 404) return false;
+  if (!res.ok) {
+    throw new DiscoveryError(
+      `GitHub repository visibility read failed for ${repo}: HTTP ${res.status}`,
+      "upstream",
+    );
+  }
+  if (res.status !== 200) return false;
+  let body: unknown;
+  try {
+    body = await res.json();
+  } catch {
+    return false;
+  }
+  if (typeof body !== "object" || body === null) return false;
+  const repoInfo = body as { private?: unknown; visibility?: unknown };
+  return (
+    repoInfo.private === false &&
+    (repoInfo.visibility === undefined || repoInfo.visibility === "public")
+  );
+}
+
 /** Recursively list SKILL.md paths (repo-relative) inside a clone, `.git` excluded. */
 export async function listSkillPathsInDir(dir: string): Promise<string[]> {
   const all = (await readdir(dir, { recursive: true })) as string[];
