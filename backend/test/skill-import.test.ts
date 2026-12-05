@@ -6,6 +6,7 @@ import { and, eq } from "drizzle-orm";
 import { db } from "../src/db/client";
 import { skills } from "../src/db/schema";
 import { clearRepoCache } from "../src/github/repos";
+import { adoptImportedSkillSourceId } from "../src/skills/import-repo";
 import { createOrgSession, json, type OrgSession } from "./helpers";
 
 // ---------------------------------------------------------------------------
@@ -495,6 +496,74 @@ describe("GET /api/skills/import/scan", () => {
     expect(renamed.body.results[0]).toEqual(
       expect.objectContaining({ action: "updated", skillId }),
     );
+  });
+
+  test("an import uses the row already stamped by the backfill", async () => {
+    const path = "skills/already-stamped/SKILL.md";
+    fixture = {
+      defaultBranch: "main",
+      commitSha: "sha-already-stamped",
+      files: { [path]: { text: canonicalDoc("AlreadyStampedSkill", "legacy content") } },
+      scanPaths: [path],
+    };
+    const first = await json<any>(`/api/skills/import`, {
+      method: "POST",
+      cookies: A.cookies,
+      body: { repo: "pub/skills", paths: [path] },
+    });
+    const skillId = first.body.results[0].skillId as string;
+    await db.update(skills).set({ sourceRepoId: null }).where(eq(skills.id, skillId));
+    await db.update(skills).set({ sourceRepoId: 101 }).where(eq(skills.id, skillId));
+
+    const imported = await json<any>(`/api/skills/import`, {
+      method: "POST",
+      cookies: A.cookies,
+      body: { repo: "pub/skills", paths: [path] },
+    });
+    expect(imported.body.results[0]).toEqual(
+      expect.objectContaining({ action: "unchanged", skillId }),
+    );
+    const rows = await db
+      .select({ id: skills.id })
+      .from(skills)
+      .where(and(eq(skills.orgId, A.orgId), eq(skills.sourcePath, path)));
+    expect(rows).toEqual([{ id: skillId }]);
+  });
+
+  test("lost legacy adoption reselects the row stamped by the backfill", async () => {
+    const path = "skills/lost-adoption/SKILL.md";
+    fixture = {
+      defaultBranch: "main",
+      commitSha: "sha-lost-adoption",
+      files: { [path]: { text: canonicalDoc("LostAdoptionSkill", "legacy content") } },
+      scanPaths: [path],
+    };
+    const first = await json<any>(`/api/skills/import`, {
+      method: "POST",
+      cookies: A.cookies,
+      body: { repo: "pub/skills", paths: [path] },
+    });
+    const skillId = first.body.results[0].skillId as string;
+    await db.update(skills).set({ sourceRepoId: null }).where(eq(skills.id, skillId));
+
+    // This is the stale row the import's combined lookup selected. The
+    // backfill wins immediately afterwards, before the conditional adoption.
+    await db.update(skills).set({ sourceRepoId: 101 }).where(eq(skills.id, skillId));
+    const resolved = await db.transaction((tx) =>
+      adoptImportedSkillSourceId(tx, {
+        orgId: A.orgId,
+        sourceRepo: "Pub/Skills",
+        sourceRepoId: 101,
+        sourcePath: path,
+        legacyRowId: skillId,
+      }),
+    );
+    expect(resolved.id).toBe(skillId);
+    const rows = await db
+      .select({ id: skills.id })
+      .from(skills)
+      .where(and(eq(skills.orgId, A.orgId), eq(skills.sourcePath, path)));
+    expect(rows).toEqual([{ id: skillId }]);
   });
 
   test("a reused repository name does not match a row with a different stored id", async () => {

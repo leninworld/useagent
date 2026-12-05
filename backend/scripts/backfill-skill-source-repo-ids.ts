@@ -8,20 +8,28 @@
  * Usage:
  *   bun run backend/scripts/backfill-skill-source-repo-ids.ts
  */
-import { and, eq, isNotNull, isNull, sql } from "drizzle-orm";
+import { and, count, eq, isNotNull, isNull, sql } from "drizzle-orm";
 import { resolveGithubRepositoryAccess } from "../src/github/auth";
 import { repositoryIdByName } from "../src/github/discovery";
 import { client, db } from "../src/db/client";
 import { skills } from "../src/db/schema";
 import {
   backfillSourceRepoIdGroup,
+  summarizeSourceRepoIdBackfill,
   type SourceRepoIdBackfillGroup,
+  type SourceRepoIdBackfillResult,
 } from "../src/skills/source-repo-id-backfill";
 
-const groups = await db
-  .selectDistinct({ orgId: skills.orgId, sourceRepo: skills.sourceRepo })
+const groups = (await db
+  .select({
+    orgId: skills.orgId,
+    sourceRepo: skills.sourceRepo,
+    rowCount: count(),
+  })
   .from(skills)
-  .where(and(isNotNull(skills.sourceRepo), isNull(skills.sourceRepoId)));
+  .where(and(isNotNull(skills.sourceRepo), isNull(skills.sourceRepoId)))
+  .groupBy(skills.orgId, skills.sourceRepo))
+  .filter((group): group is typeof group & { sourceRepo: string } => group.sourceRepo !== null);
 const accessByOrg = new Map<
   string,
   ReturnType<typeof resolveGithubRepositoryAccess>
@@ -36,14 +44,10 @@ function accessForOrg(orgId: string): ReturnType<typeof resolveGithubRepositoryA
   return access;
 }
 
-let stamped = 0;
-let skipped = 0;
-let missing = 0;
-let failed = 0;
+const results: SourceRepoIdBackfillResult[] = [];
 
 console.log(`[source-repo-id-backfill] checking ${groups.length} repository name(s)...`);
 for (const candidate of groups) {
-  if (!candidate.sourceRepo) continue;
   const rows = await db
     .select({ id: skills.id, sourcePath: skills.sourcePath })
     .from(skills)
@@ -102,15 +106,14 @@ for (const candidate of groups) {
       return new Set(updated.map((row) => row.id));
     },
   });
+  results.push(result);
 
   const label = `${group.orgId} ${group.sourceRepo}`;
   if (result.status === "not_found") {
-    missing += group.rows.length;
     console.warn(`[source-repo-id-backfill] ${label}: not found; left ${group.rows.length} row(s) null`);
     continue;
   }
   if (result.status === "failed" || result.status === "rate_limited") {
-    failed += group.rows.length;
     console.error(`[source-repo-id-backfill] ${label}: ${result.error}`);
     if (result.stop) {
       console.error("[source-repo-id-backfill] stopping because GitHub is rate limited");
@@ -119,16 +122,16 @@ for (const candidate of groups) {
     continue;
   }
 
-  stamped += result.stampedRowIds.length;
-  skipped += result.skippedRowIds.length;
   console.log(
     `[source-repo-id-backfill] ${label}: id=${result.repositoryId} ` +
       `stamped=${result.stampedRowIds.length} skipped=${result.skippedRowIds.length}`,
   );
 }
 
+const summary = summarizeSourceRepoIdBackfill(groups, results);
 console.log(
-  `[source-repo-id-backfill] done: stamped=${stamped} skipped=${skipped} ` +
-    `not_found=${missing} failed=${failed}`,
+  `[source-repo-id-backfill] done: stamped=${summary.stamped} skipped=${summary.skipped} ` +
+    `not_found=${summary.notFound} failed=${summary.failed} not_reached=${summary.notReached}`,
 );
+if (summary.unsuccessful) process.exitCode = 1;
 await client.end({ timeout: 5 });

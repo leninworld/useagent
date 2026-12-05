@@ -33,6 +33,59 @@ export interface SourceRepoIdBackfillResult {
   stop: boolean;
 }
 
+export interface SourceRepoIdBackfillSummaryGroup {
+  rowCount: number;
+}
+
+export interface SourceRepoIdBackfillSummary {
+  stamped: number;
+  skipped: number;
+  notFound: number;
+  failed: number;
+  notReached: number;
+  unsuccessful: boolean;
+}
+
+/** Summarize the processed prefix and account for every row after a stop. */
+export function summarizeSourceRepoIdBackfill(
+  groups: readonly SourceRepoIdBackfillSummaryGroup[],
+  results: readonly SourceRepoIdBackfillResult[],
+): SourceRepoIdBackfillSummary {
+  if (results.length > groups.length) {
+    throw new Error("backfill results cannot outnumber groups");
+  }
+
+  let stamped = 0;
+  let skipped = 0;
+  let notFound = 0;
+  let failed = 0;
+  let hadFailure = false;
+  for (let index = 0; index < results.length; index += 1) {
+    const result = results[index]!;
+    const rowCount = groups[index]!.rowCount;
+    if (result.status === "stamped") {
+      stamped += result.stampedRowIds.length;
+      skipped += result.skippedRowIds.length;
+    } else if (result.status === "not_found") {
+      notFound += rowCount;
+    } else {
+      failed += rowCount;
+      hadFailure = true;
+    }
+  }
+  const notReached = groups
+    .slice(results.length)
+    .reduce((total, group) => total + group.rowCount, 0);
+  return {
+    stamped,
+    skipped,
+    notFound,
+    failed,
+    notReached,
+    unsuccessful: hadFailure || notReached > 0,
+  };
+}
+
 /** Decide and apply one repository-name backfill. All effects are injected so
  * the stop, continue, and per-row conflict rules are testable without a DB. */
 export async function backfillSourceRepoIdGroup(
