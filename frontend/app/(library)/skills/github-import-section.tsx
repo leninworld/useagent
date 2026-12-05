@@ -46,6 +46,7 @@ const OUTCOME_CHIP: Record<
   protected: { label: "Protected", color: "yellow" },
   skipped: { label: "Skipped", color: "rose" },
 };
+const MAX_PUBLIC_IMPORT_SELECTION = 100;
 
 export function GithubImportSection({
   onImported,
@@ -144,6 +145,8 @@ export function GithubImportSection({
   };
 
   const publicRepoInvalid = publicRepoInput.length > 0 && !parsePublicRepoRef(publicRepoInput);
+  const publicSelectionOverLimit =
+    publicRepoInput.length > 0 && selected.size > MAX_PUBLIC_IMPORT_SELECTION;
 
   const onScan = async () => {
     if (!repo) return;
@@ -189,7 +192,7 @@ export function GithubImportSection({
   };
 
   const onImport = async () => {
-    if (!scan || selected.size === 0 || importInFlight.current) return;
+    if (!scan || selected.size === 0 || publicSelectionOverLimit || importInFlight.current) return;
     const importingRepo = repo;
     const importingRepoGeneration = repoGeneration.current;
     const generation = ++importGeneration.current;
@@ -329,6 +332,8 @@ export function GithubImportSection({
                         ? "Too large"
                         : outcome.action === "skipped" && outcome.reason === "not_found"
                           ? "Not found"
+                          : outcome.action === "skipped" && outcome.reason === "limit"
+                            ? "Limit reached"
                           : OUTCOME_CHIP[outcome.action].label}
                     </Chip>
                   ) : candidate.alreadyImported ? (
@@ -354,13 +359,18 @@ export function GithubImportSection({
             <Button
               variant="primary"
               size="small"
-              disabled={selected.size === 0 || importing}
+              disabled={selected.size === 0 || importing || publicSelectionOverLimit}
               onClick={onImport}
             >
               {importing && activeImportRepo === repo
                 ? "Importing..."
                 : `Import selected${selected.size > 0 ? ` (${selected.size})` : ""}`}
             </Button>
+            {publicSelectionOverLimit && (
+              <p className="text-caption-1-regular text-text-error-primary">
+                Select at most 100 skills to import from a public repository at a time.
+              </p>
+            )}
             {importErrorStatus !== null && (
               <p className="text-caption-1-regular text-text-error-primary">
                 {importErrorStatus === 429

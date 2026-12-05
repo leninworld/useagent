@@ -17,6 +17,8 @@ import { orgScope } from "../middleware/org";
 import { errorMessage } from "../util/error-message";
 import { importSkills, scanSkillCandidates } from "./import";
 
+export const MAX_PUBLIC_IMPORT_PATHS = 100;
+
 // ---------------------------------------------------------------------------
 // GitHub skill import routes ("import Skills from a repo"). Mounted
 // at /api/skills/import, org-scoped like the rest of the skills surface. The
@@ -77,17 +79,20 @@ async function resolveImportAccess(
   repo: string,
   orgId: string,
   enforceScanSizeLimit = false,
-): Promise<{ access: GithubRepositoryAccess; repo: string } | null> {
+): Promise<{ access: GithubRepositoryAccess; repo: string; listed: boolean } | null> {
   const known = await isKnownRepo(repo, orgId);
-  if (known) return { access: await resolveGithubRepositoryAccess(orgId), repo };
+  if (known) {
+    return { access: await resolveGithubRepositoryAccess(orgId), repo, listed: true };
+  }
 
-  return resolveUnlistedImportAccess(
+  const resolved = await resolveUnlistedImportAccess(
     repo,
     orgId,
     resolveGithubRepositoryAccess,
     publicRepoInfo,
     enforceScanSizeLimit,
   );
+  return resolved ? { ...resolved, listed: false } : null;
 }
 
 // GET /api/skills/import/scan?repo=owner/name — the SKILL.md files the repo
@@ -130,7 +135,7 @@ skillImportRoutes.post("/", async (c) => {
   if (paths.length === 0) {
     return c.json({ error: "paths must be a non-empty array of file paths" }, 400);
   }
-  let resolved: { access: GithubRepositoryAccess; repo: string } | null;
+  let resolved: { access: GithubRepositoryAccess; repo: string; listed: boolean } | null;
   try {
     resolved = await resolveImportAccess(repo, c.get("orgId"));
   } catch (e) {
@@ -140,9 +145,24 @@ skillImportRoutes.post("/", async (c) => {
   if (!resolved) {
     return c.json({ error: "repository is not available to this organization" }, 403);
   }
+  const distinctPaths = [...new Set(paths)];
+  if (!resolved.listed && distinctPaths.length > MAX_PUBLIC_IMPORT_PATHS) {
+    return c.json(
+      { error: "Import at most 100 skills from a public repository at a time." },
+      400,
+    );
+  }
 
   try {
-    return c.json(await importSkills(c.get("orgId"), resolved.repo, paths, resolved.access));
+    return c.json(
+      await importSkills(
+        c.get("orgId"),
+        resolved.repo,
+        distinctPaths,
+        resolved.access,
+        resolved.listed ? undefined : {},
+      ),
+    );
   } catch (e) {
     if (e instanceof DiscoveryError) return c.json({ error: e.message }, discoveryErrorStatus(e));
     throw e;

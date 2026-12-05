@@ -1,14 +1,12 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, mock, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
 import { clearRepoCache } from "../src/github/repos";
+import { importSkills } from "../src/skills/import";
 import { createOrgSession, json, type OrgSession } from "./helpers";
 
 // ---------------------------------------------------------------------------
 // GitHub skill-import routes, end-to-end against the real Hono app + test DB.
 // Scan discovery works from a server-side git clone, so the clone module is
-// mocked (mock.module) to materialize the fixture files into a temp dir; the
+// mocked (mock.module) to return fixture blobs from Git object storage; the
 // pinned-commit import read stays on the /contents API, mocked at
 // globalThis.fetch (the same seam github-app-auth.test uses). A PAT in env
 // forces resolveGithubAuth down the no-network path. Non-github requests pass
@@ -34,6 +32,7 @@ let fixture: Fixture;
 const visibilityRequests: string[] = [];
 const githubRequests: Array<{ path: string; authorization: string | null }> = [];
 const cloneTokens: Array<string | null> = [];
+let contentsDelayMs = 0;
 
 function canonicalDoc(name: string, description: string): string {
   return `---
@@ -157,6 +156,9 @@ function installGithubMock(): void {
 
     const contents = /^\/repos\/([^/]+\/[^/]+)\/contents\/(.+)$/.exec(p);
     if (contents) {
+      if (contentsDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, contentsDelayMs));
+      }
       if (contents[1]?.toLowerCase() === "pub/changed") {
         return new Response(JSON.stringify({ message: "Not Found" }), { status: 404 });
       }
@@ -176,18 +178,6 @@ function installGithubMock(): void {
   }) as unknown as typeof fetch;
 }
 
-/** Fake clone: write the fixture files into a fresh temp dir. Declared-size
- *  entries are padded to that many bytes so the on-disk stat matches. */
-async function materializeFixtureClone(): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), "skill-import-test-"));
-  for (const [path, f] of Object.entries(fixture.files)) {
-    const abs = join(dir, path);
-    await mkdir(dirname(abs), { recursive: true });
-    await writeFile(abs, f.size !== undefined ? Buffer.alloc(f.size, 0x78) : f.text);
-  }
-  return dir;
-}
-
 const realClone = { ...(await import("../src/wiki-gen/clone")) };
 
 function installCloneMock(): void {
@@ -196,16 +186,18 @@ function installCloneMock(): void {
     cloneSkillFilesAtHead: async (repo: string, access: { token: string | null }) => {
       if (!realClone.isValidRepoRef(repo)) throw new Error(`invalid repo ref: ${repo}`);
       cloneTokens.push(access.token);
-      const dir = await materializeFixtureClone();
       return {
-        dir,
+        dir: "/unused/mock-skill-clone",
         defaultBranch: fixture.defaultBranch,
         commitSha: fixture.commitSha,
         paths: fixture.scanPaths,
+        files: fixture.scanPaths.map((path) => {
+          const file = fixture.files[path]!;
+          const sizeBytes = fileSize(file);
+          return { path, sizeBytes, text: sizeBytes > 64 * 1024 ? null : file.text };
+        }),
         truncated: false,
-        cleanup: async () => {
-          await rm(dir, { recursive: true, force: true });
-        },
+        cleanup: async () => {},
       };
     },
     resolveRemoteHeadSha: async (_repo: string, access: { token: string | null }) => {
@@ -242,6 +234,7 @@ beforeEach(() => {
   visibilityRequests.length = 0;
   githubRequests.length = 0;
   cloneTokens.length = 0;
+  contentsDelayMs = 0;
 });
 
 const DEPLOY = ".claude/skills/deploy/SKILL.md";
@@ -345,6 +338,76 @@ describe("GET /api/skills/import/scan", () => {
     expect(listedContents.map((request) => request.authorization)).toEqual([
       "Bearer ghp_faketest_import",
     ]);
+  });
+
+  test("refuses 101 or 1,001 distinct public paths before any contents read", async () => {
+    for (const count of [101, 1001]) {
+      const before = githubRequests.filter((request) => request.path.includes("/contents/")).length;
+      const paths = Array.from({ length: count }, (_, index) => `skills/${index}/SKILL.md`);
+      const imported = await json<any>(`/api/skills/import`, {
+        method: "POST",
+        cookies: A.cookies,
+        body: { repo: "pub/skills", paths },
+      });
+      expect(imported.status).toBe(400);
+      expect(imported.body.error).toBe(
+        "Import at most 100 skills from a public repository at a time.",
+      );
+      expect(
+        githubRequests.filter((request) => request.path.includes("/contents/")).length,
+      ).toBe(before);
+    }
+  });
+
+  test("does not apply the public path count cap to a listed repository", async () => {
+    const paths = Array.from({ length: 101 }, (_, index) => `skills/missing-${index}/SKILL.md`);
+    const imported = await json<any>(`/api/skills/import`, {
+      method: "POST",
+      cookies: A.cookies,
+      body: { repo: "acme/tools", paths },
+    });
+    expect(imported.status).toBe(200);
+    expect(imported.body.results).toHaveLength(101);
+    expect(imported.body.results.every((result: any) => result.reason === "not_found")).toBe(true);
+  });
+
+  test("marks unread public-import paths when the deadline or byte cap is reached", async () => {
+    const first = "skills/limited-first/SKILL.md";
+    const second = "skills/limited-second/SKILL.md";
+    fixture.files = {
+      [first]: { text: canonicalDoc("LimitedFirst", "first") },
+      [second]: { text: canonicalDoc("LimitedSecond", "second") },
+    };
+    fixture.commitSha = "sha-limits1";
+    const access = {
+      orgId: A.orgId,
+      token: "ghp_faketest_import",
+      owner: "acme",
+      source: "pat" as const,
+      connectionId: null,
+    };
+
+    const byteLimited = await importSkills(A.orgId, "acme/bytes", [first, second], access, {
+      maxBytes: fileSize(fixture.files[first]!),
+      maxMs: 60_000,
+    });
+    expect(byteLimited.results[0]).toMatchObject({ path: first, action: "created" });
+    expect(byteLimited.results[1]).toEqual({ path: second, action: "skipped", reason: "limit" });
+
+    contentsDelayMs = 10;
+    const deadlineLimited = await importSkills(
+      A.orgId,
+      "acme/deadline",
+      [first, second],
+      access,
+      { maxBytes: 1024 * 1024, maxMs: 5 },
+    );
+    expect(deadlineLimited.results[0]).toMatchObject({ path: first, action: "created" });
+    expect(deadlineLimited.results[1]).toEqual({
+      path: second,
+      action: "skipped",
+      reason: "limit",
+    });
   });
 
   test("a repository without explicit public visibility is forbidden", async () => {

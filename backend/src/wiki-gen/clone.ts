@@ -4,7 +4,7 @@
  * passed through list/head/clone/read). First-party harness code, so this runs OUTSIDE
  * any sandbox — no Daytona spend. The clone is deleted after the wiki is built.
  *
- * The credential is applied one-shot as an http.extraHeader for THIS clone only
+ * The credential is applied one-shot as a GitHub-scoped http extraHeader for THIS clone only
  * (never written to .git/config), and Basic auth with the "x-access-token"
  * username is the form GitHub's smart-HTTP endpoint accepts for both a PAT and
  * an App token (a Bearer header is API-only). Same convention as the sandbox
@@ -20,6 +20,9 @@ import { isSkillPath } from "../github/skill-path";
 
 const exec = promisify(execFile);
 const CLONE_TIMEOUT_MS = 120_000;
+export const MAX_SCAN_FETCH_BYTES = 64 * 1024 * 1024;
+export const MAX_SCAN_SKILL_BYTES = 64 * 1024;
+const SCAN_FETCH_BATCH_SIZE = 50;
 /** Directories left by releases before the product rename are still cleaned. */
 export const LEGACY_REPOSITORY_SCRATCH_PREFIXES = ["skynet-wiki-", "skynet-read-"] as const;
 const REPOSITORY_SCRATCH_PREFIXES = [
@@ -66,17 +69,69 @@ export function isValidRepoRef(ref: string): boolean {
   return /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/.test(ref);
 }
 
-/** One-shot git auth env (http.extraHeader, never written to .git/config). */
-function gitAuthEnv(token: string | null): NodeJS.ProcessEnv {
+function gitConfigEnv(entries: ReadonlyArray<readonly [string, string]>): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
-  if (token) {
-    env.GIT_CONFIG_COUNT = "1";
-    env.GIT_CONFIG_KEY_0 = "http.extraHeader";
-    env.GIT_CONFIG_VALUE_0 = `Authorization: Basic ${Buffer.from(
-      `x-access-token:${token}`,
-    ).toString("base64")}`;
+  env.GIT_CONFIG_COUNT = String(entries.length);
+  for (const [index, [key, value]] of entries.entries()) {
+    env[`GIT_CONFIG_KEY_${index}`] = key;
+    env[`GIT_CONFIG_VALUE_${index}`] = value;
   }
   return env;
+}
+
+/** One-shot GitHub auth env, never written to .git/config. */
+export function gitAuthEnv(token: string | null): NodeJS.ProcessEnv {
+  return gitConfigEnv(
+    token
+      ? [
+          [
+            "http.https://github.com/.extraHeader",
+            `Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`,
+          ],
+        ]
+      : [],
+  );
+}
+
+/** Scan-only Git settings: no LFS smudge, submodules, or unapproved transports. */
+export function skillScanGitEnv(token: string | null, allowFileProtocol = false): NodeJS.ProcessEnv {
+  const entries: Array<readonly [string, string]> = [
+    ["filter.lfs.smudge", ""],
+    ["filter.lfs.process", ""],
+    ["filter.lfs.required", "false"],
+    ["submodule.recurse", "false"],
+    ["protocol.allow", "never"],
+    ["protocol.https.allow", "always"],
+  ];
+  if (allowFileProtocol) entries.push(["protocol.file.allow", "always"]);
+  if (token) {
+    entries.push([
+      "http.https://github.com/.extraHeader",
+      `Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString("base64")}`,
+    ]);
+  }
+  const env = gitConfigEnv(entries);
+  env.GIT_LFS_SKIP_SMUDGE = "1";
+  return env;
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/** Remove every form of the Git smart-HTTP credential from an error. */
+export function redactGitError(error: unknown, token: string | null): string {
+  let message = error instanceof Error ? error.message : String(error);
+  message = message
+    .replace(/x-access-token:[^@\s]+/gi, "x-access-token:***")
+    .replace(/Authorization:\s*[^\r\n]*/gi, "Authorization: ***");
+  if (token) {
+    const basic = Buffer.from(`x-access-token:${token}`).toString("base64");
+    message = message
+      .replace(new RegExp(escapeRegExp(basic), "g"), "***")
+      .replace(new RegExp(escapeRegExp(token), "g"), "***");
+  }
+  return message;
 }
 
 /** The repo exists but has no commits yet, so there is no HEAD to read. */
@@ -107,10 +162,7 @@ export async function resolveRemoteHeadSha(
       maxBuffer: 1024 * 1024,
     }));
   } catch (e) {
-    const msg =
-      e instanceof Error
-        ? e.message.replace(/x-access-token:[^@\s]+/g, "x-access-token:***")
-        : String(e);
+    const msg = redactGitError(e, access.token);
     throw new Error(`failed to resolve HEAD of ${repo}: ${msg.slice(0, 200)}`);
   }
   // ls-remote succeeds with no output on a repo that has no commits.
@@ -150,7 +202,7 @@ export async function cloneRepoToTemp(
   } catch (e) {
     await cleanup();
     // Never echo the credential — git failures reference only the URL.
-    const msg = e instanceof Error ? e.message.replace(/x-access-token:[^@\s]+/g, "x-access-token:***") : String(e);
+    const msg = redactGitError(e, access.token);
     throw new Error(`failed to clone ${repo}: ${msg.slice(0, 200)}`);
   }
 
@@ -173,19 +225,27 @@ export interface ClonedRepoAtHead extends ClonedRepo {
 
 export interface ClonedSkillFilesAtHead extends ClonedRepoAtHead {
   paths: string[];
+  files: Array<{ path: string; sizeBytes: number; text: string | null }>;
   truncated: boolean;
+}
+
+interface SkillTreeEntry {
+  path: string;
+  oid: string;
 }
 
 async function listSkillPathsInTree(
   dir: string,
   timeoutMs: number,
-): Promise<{ paths: string[]; count: number }> {
+  env: NodeJS.ProcessEnv,
+): Promise<{ entries: SkillTreeEntry[]; count: number }> {
   return await new Promise((resolve, reject) => {
     const child = spawn("git", ["-C", dir, "ls-tree", "-r", "-z", "HEAD"], {
+      env,
       stdio: ["ignore", "pipe", "pipe"],
     });
     const decoder = new TextDecoder("utf-8", { fatal: true });
-    const paths: string[] = [];
+    const entries: SkillTreeEntry[] = [];
     let matchingCount = 0;
     let pending: Buffer<ArrayBufferLike> = Buffer.alloc(0);
     let stderr = "";
@@ -198,8 +258,13 @@ async function listSkillPathsInTree(
     const addRecord = (record: Buffer) => {
       const tab = record.indexOf(0x09);
       if (tab === -1) return;
-      const [mode, type] = record.subarray(0, tab).toString("ascii").split(" ");
-      if ((mode !== "100644" && mode !== "100755") || type !== "blob") return;
+      const [mode, type, oid] = record.subarray(0, tab).toString("ascii").split(" ");
+      if (
+        (mode !== "100644" && mode !== "100755") ||
+        type !== "blob" ||
+        !oid ||
+        !/^[0-9a-f]{40,64}$/.test(oid)
+      ) return;
       let path: string;
       try {
         path = decoder.decode(record.subarray(tab + 1));
@@ -208,7 +273,7 @@ async function listSkillPathsInTree(
       }
       if (isSkillPath(path)) {
         matchingCount += 1;
-        paths.push(path);
+        entries.push({ path, oid });
       }
     };
 
@@ -235,10 +300,163 @@ async function listSkillPathsInTree(
       } else if (code !== 0) {
         reject(new Error(`git ls-tree failed: ${stderr.trim().slice(0, 200)}`));
       } else {
-        resolve({ paths: paths.sort((a, b) => a.localeCompare(b)), count: matchingCount });
+        resolve({
+          entries: entries.sort((a, b) => a.path.localeCompare(b.path)),
+          count: matchingCount,
+        });
       }
     });
   });
+}
+
+async function runGitWithInput(
+  dir: string,
+  args: string[],
+  input: string,
+  env: NodeJS.ProcessEnv,
+  timeoutMs: number,
+  maxOutputBytes: number,
+): Promise<Buffer> {
+  return await new Promise((resolve, reject) => {
+    const child = spawn("git", ["-C", dir, ...args], { env, stdio: ["pipe", "pipe", "pipe"] });
+    const stdout: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderr = "";
+    let timedOut = false;
+    let settled = false;
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(Buffer.concat(stdout, stdoutBytes));
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGKILL");
+    }, timeoutMs);
+    child.stdout.on("data", (chunk: Buffer) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > maxOutputBytes) {
+        child.kill("SIGKILL");
+        finish(new Error("git output exceeded its scan limit"));
+        return;
+      }
+      stdout.push(chunk);
+    });
+    child.stderr.on("data", (chunk: Buffer) => {
+      if (stderr.length < 8_192) stderr += chunk.toString("utf8");
+    });
+    child.on("error", (error) => finish(error));
+    child.on("close", (code) => {
+      if (timedOut) finish(new Error("git command timed out"));
+      else if (code !== 0) finish(new Error(`git command failed: ${stderr.trim().slice(0, 200)}`));
+      else finish();
+    });
+    child.stdin.end(input);
+  });
+}
+
+async function fetchSkillBlobs(
+  dir: string,
+  entries: SkillTreeEntry[],
+  env: NodeJS.ProcessEnv,
+  deadline: number,
+  timeoutMs: number,
+  maxFetchBytes: number,
+): Promise<Array<{ path: string; sizeBytes: number; text: string | null }>> {
+  const distinctOids = [...new Set(entries.map((entry) => entry.oid))];
+  const sizes = new Map<string, number>();
+  let totalBytes = 0;
+  for (let index = 0; index < distinctOids.length; index += SCAN_FETCH_BATCH_SIZE) {
+    const batch = distinctOids.slice(index, index + SCAN_FETCH_BATCH_SIZE);
+    const input = `${batch.join("\n")}\n`;
+    await runGitWithInput(
+      dir,
+      [
+        "-c",
+        "fetch.negotiationAlgorithm=noop",
+        "fetch",
+        "--no-tags",
+        "--no-write-fetch-head",
+        "--recurse-submodules=no",
+        "--filter=blob:none",
+        "origin",
+        "--stdin",
+      ],
+      input,
+      env,
+      remainingCloneTime(deadline, timeoutMs),
+      1024 * 1024,
+    );
+    const checked = await runGitWithInput(
+      dir,
+      ["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
+      input,
+      env,
+      remainingCloneTime(deadline, timeoutMs),
+      1024 * 1024,
+    );
+    for (const line of checked.toString("utf8").trim().split("\n")) {
+      const [oid, type, sizeText] = line.split(" ");
+      const size = Number(sizeText);
+      if (!oid || type !== "blob" || !Number.isSafeInteger(size) || size < 0) {
+        throw new Error("git cat-file returned invalid blob metadata");
+      }
+      sizes.set(oid, size);
+      totalBytes += size;
+    }
+    if (totalBytes > maxFetchBytes) {
+      throw new SkillScanTooLargeError();
+    }
+  }
+
+  const readableOids = distinctOids.filter(
+    (oid) => (sizes.get(oid) ?? Infinity) <= MAX_SCAN_SKILL_BYTES,
+  );
+  const contents = new Map<string, string>();
+  if (readableOids.length > 0) {
+    const output = await runGitWithInput(
+      dir,
+      ["cat-file", "--batch"],
+      `${readableOids.join("\n")}\n`,
+      env,
+      remainingCloneTime(deadline, timeoutMs),
+      maxFetchBytes + readableOids.length * 128,
+    );
+    let offset = 0;
+    for (const expectedOid of readableOids) {
+      const newline = output.indexOf(0x0a, offset);
+      if (newline === -1) throw new Error("git cat-file returned incomplete blob metadata");
+      const [oid, type, sizeText] = output.subarray(offset, newline).toString("ascii").split(" ");
+      const size = Number(sizeText);
+      const contentStart = newline + 1;
+      const contentEnd = contentStart + size;
+      if (
+        oid !== expectedOid ||
+        type !== "blob" ||
+        !Number.isSafeInteger(size) ||
+        contentEnd >= output.length ||
+        output[contentEnd] !== 0x0a
+      ) {
+        throw new Error("git cat-file returned invalid blob content");
+      }
+      contents.set(oid, output.subarray(contentStart, contentEnd).toString("utf8"));
+      offset = contentEnd + 1;
+    }
+  }
+  return entries.map(({ path, oid }) => ({
+    path,
+    sizeBytes: sizes.get(oid)!,
+    text: contents.get(oid) ?? null,
+  }));
+}
+
+export class SkillScanTooLargeError extends Error {
+  constructor() {
+    super("skill scan content exceeds the fetch limit");
+    this.name = "SkillScanTooLargeError";
+  }
 }
 
 function remainingCloneTime(deadline: number, timeoutMs: number): number {
@@ -262,6 +480,7 @@ export async function cloneSkillFilesAtHead(
   maxCandidates: number,
   remoteUrl?: string,
   timeoutMs: number = CLONE_TIMEOUT_MS,
+  maxFetchBytes: number = MAX_SCAN_FETCH_BYTES,
 ): Promise<ClonedSkillFilesAtHead> {
   const deadline = Date.now() + timeoutMs;
   if (!isValidRepoRef(repo)) throw new Error(`invalid repo ref: ${repo}`);
@@ -270,10 +489,10 @@ export async function cloneSkillFilesAtHead(
   const cleanup = async () => {
     await rm(dir, { recursive: true, force: true }).catch(() => {});
   };
-  const env = gitAuthEnv(access.token);
+  const env = skillScanGitEnv(access.token, remoteUrl !== undefined);
 
   try {
-    await exec("git", ["clone", "--depth", "1", "--filter=blob:none", "--no-checkout", url, dir], {
+    await exec("git", ["clone", "--depth", "1", "--filter=blob:none", "--no-checkout", "--no-recurse-submodules", url, dir], {
       env,
       timeout: remainingCloneTime(deadline, timeoutMs),
       killSignal: "SIGKILL",
@@ -294,40 +513,29 @@ export async function cloneSkillFilesAtHead(
     const candidates = await listSkillPathsInTree(
       dir,
       remainingCloneTime(deadline, timeoutMs),
+      env,
     );
     const commitSha = shaOutput.trim();
     if (!/^[0-9a-f]{40}$/.test(commitSha)) {
       throw new Error(`clone of ${repo} has no HEAD commit`);
     }
     const truncated = candidates.count > maxCandidates;
-    const paths = candidates.paths.slice(0, maxCandidates);
-    for (let index = 0; index < paths.length; index += 100) {
-      await exec(
-        "git",
-        [
-          "--literal-pathspecs",
-          "-c",
-          "core.symlinks=true",
-          "-C",
-          dir,
-          "checkout",
-          "HEAD",
-          "--",
-          ...paths.slice(index, index + 100),
-        ],
-        {
-          env,
-          timeout: remainingCloneTime(deadline, timeoutMs),
-          killSignal: "SIGKILL",
-          maxBuffer: 16 * 1024 * 1024,
-        },
-      );
-    }
+    const selected = candidates.entries.slice(0, maxCandidates);
+    const paths = selected.map((entry) => entry.path);
+    const files = await fetchSkillBlobs(
+      dir,
+      selected,
+      env,
+      deadline,
+      timeoutMs,
+      maxFetchBytes,
+    );
     return {
       dir,
       defaultBranch: branchOutput.trim() || "main",
       commitSha,
       paths,
+      files,
       truncated,
       cleanup,
     };
@@ -336,10 +544,8 @@ export async function cloneSkillFilesAtHead(
     if (cloneTimedOut(e, deadline)) {
       throw new Error(`failed to clone ${repo}: timed out after ${timeoutMs} ms`);
     }
-    const msg =
-      e instanceof Error
-        ? e.message.replace(/x-access-token:[^@\s]+/g, "x-access-token:***")
-        : String(e);
+    if (e instanceof SkillScanTooLargeError) throw e;
+    const msg = redactGitError(e, access.token);
     throw new Error(`failed to clone ${repo}: ${msg.slice(0, 200)}`);
   }
 }
@@ -408,10 +614,7 @@ export async function readFileAtCommit(
       return null;
     }
   } catch (e) {
-    const msg =
-      e instanceof Error
-        ? e.message.replace(/x-access-token:[^@\s]+/g, "x-access-token:***")
-        : String(e);
+    const msg = redactGitError(e, access.token);
     throw new Error(`failed to read ${repo}@${commitSha}:${path}: ${msg.slice(0, 200)}`);
   } finally {
     await cleanup();

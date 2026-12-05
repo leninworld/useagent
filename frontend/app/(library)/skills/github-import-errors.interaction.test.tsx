@@ -173,6 +173,30 @@ describe("GithubImportSection failures", () => {
     ]);
   });
 
+  test("disables a pasted public import when more than 100 skills are selected", async () => {
+    scanResponse = () =>
+      Response.json({
+        repo: "pub/skills",
+        sha: "1234567890",
+        candidates: Array.from({ length: 101 }, (_, index) => ({
+          path: `skills/${index}/SKILL.md`,
+          name: `Skill ${index}`,
+          description: "Public skill.",
+          sizeBytes: 120,
+          alreadyImported: false,
+        })),
+        skipped: [],
+        truncated: false,
+      });
+    await typePublicRepo("github.com/pub/skills");
+    await click(button("Scan repository", container ?? document.body));
+
+    expect(button("Import selected", container ?? document.body).disabled).toBe(true);
+    expect(container?.textContent).toContain(
+      "Select at most 100 skills to import from a public repository at a time.",
+    );
+  });
+
   test("pasting a GitHub URL enables scan and uses the normalized repository", async () => {
     scanResponse = () =>
       Response.json({

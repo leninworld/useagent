@@ -1,9 +1,10 @@
-import { lstat, readFile } from "node:fs/promises";
-import { join } from "node:path";
 import {
   cloneSkillFilesAtHead,
   EmptyRepositoryError,
+  MAX_SCAN_FETCH_BYTES,
+  MAX_SCAN_SKILL_BYTES,
   resolveRemoteHeadSha,
+  SkillScanTooLargeError,
 } from "../wiki-gen/clone";
 import type { GithubRepositoryAccess } from "./auth";
 import { isSkillPath } from "./skill-path";
@@ -29,7 +30,7 @@ const GITHUB_API = "https://api.github.com";
 const FETCH_TIMEOUT_MS = 8_000;
 /** SKILL.md files above this are skipped, never imported (guards against a huge
  *  file blowing up a revision row / the injected context). */
-export const MAX_SKILL_BYTES = 64 * 1024;
+export const MAX_SKILL_BYTES = MAX_SCAN_SKILL_BYTES;
 /** Upper bound on how many SKILL.md files one scan reads. Reads come from a
  *  local shallow clone (cheap disk I/O, not per-file API calls), so this only
  *  bounds the response payload; a repo with more is reported `truncated`.
@@ -96,9 +97,13 @@ function ghHeaders(token: string | null): Record<string, string> {
 
 /** GET with a bounded timeout. A non-2xx is an upstream DiscoveryError naming the
  *  endpoint + status; a 404 is treated specially by callers that need it. */
-async function ghGet(url: string, token: string | null): Promise<Response> {
+async function ghGet(
+  url: string,
+  token: string | null,
+  timeoutMs: number = FETCH_TIMEOUT_MS,
+): Promise<Response> {
   const ac = new AbortController();
-  const timer = setTimeout(() => ac.abort(), FETCH_TIMEOUT_MS);
+  const timer = setTimeout(() => ac.abort(), timeoutMs);
   try {
     const response = await fetch(url, { headers: ghHeaders(token), signal: ac.signal });
     if (
@@ -202,29 +207,6 @@ export async function publicRepoInfo(
 }
 
 /** Read only regular SKILL.md files from a cloned repository. */
-export async function readSkillFiles(
-  dir: string,
-  paths: string[],
-): Promise<DiscoveredSkillFile[]> {
-  const files = await Promise.all(
-    paths.map(async (path): Promise<DiscoveredSkillFile | null> => {
-      try {
-        const abs = join(dir, path);
-        const info = await lstat(abs);
-        if (!info.isFile()) return null;
-        const sizeBytes = info.size;
-        if (sizeBytes > MAX_SKILL_BYTES) return { path, sizeBytes, text: null };
-        return { path, sizeBytes, text: await readFile(abs, "utf8") };
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code === "ENOENT" || code === "ENOTDIR") return null;
-        throw error;
-      }
-    }),
-  );
-  return files.filter((file): file is DiscoveredSkillFile => file !== null);
-}
-
 /**
  * Scan a repo for SKILL.md files on its default branch. Reads the text of every
  * file within the size cap (oversize ones come back with `text: null` so the
@@ -234,19 +216,32 @@ export async function readSkillFiles(
 export async function discoverSkillFiles(
   repo: string,
   access: GithubRepositoryAccess,
+  limits: { remoteUrl?: string; maxFetchBytes?: number } = {},
 ): Promise<DiscoverResult> {
   const ref = parseRepoRef(repo);
   if (!ref) throw new DiscoveryError(`invalid repo ref "${repo}"`, "bad_request");
 
   let cloned: Awaited<ReturnType<typeof cloneSkillFilesAtHead>>;
   try {
-    cloned = await cloneSkillFilesAtHead(repo, access, MAX_CANDIDATES);
+    cloned = await cloneSkillFilesAtHead(
+      repo,
+      access,
+      MAX_CANDIDATES,
+      limits.remoteUrl,
+      undefined,
+      limits.maxFetchBytes ?? MAX_SCAN_FETCH_BYTES,
+    );
   } catch (e) {
+    if (e instanceof SkillScanTooLargeError) {
+      throw new DiscoveryError(
+        `${repo} has more SKILL.md content than one scan reads (over 64 MB).`,
+        "too_large",
+      );
+    }
     throw new DiscoveryError(errorMessage(e), "upstream");
   }
   try {
-    const files = await readSkillFiles(cloned.dir, cloned.paths);
-    return { commitSha: cloned.commitSha, files, truncated: cloned.truncated };
+    return { commitSha: cloned.commitSha, files: cloned.files, truncated: cloned.truncated };
   } finally {
     await cloned.cleanup();
   }
@@ -278,6 +273,7 @@ export async function fetchSkillFileAtCommit(
   path: string,
   commitSha: string,
   access: GithubRepositoryAccess,
+  timeoutMs: number = FETCH_TIMEOUT_MS,
 ): Promise<FetchedSkillFile | null> {
   const ref = parseRepoRef(repo);
   if (!ref) throw new DiscoveryError(`invalid repo ref "${repo}"`, "bad_request");
@@ -287,6 +283,7 @@ export async function fetchSkillFileAtCommit(
   const res = await ghGet(
     `${GITHUB_API}/repos/${ref.owner}/${ref.name}/contents/${encodedPath}?ref=${commitSha}`,
     access.token,
+    timeoutMs,
   );
   if (res.status === 404) return null;
   if (!res.ok) {

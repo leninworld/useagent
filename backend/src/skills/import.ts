@@ -50,9 +50,17 @@ export interface ScanResult {
 export interface ImportOutcome {
   path: string;
   action: "created" | "updated" | "unchanged" | "skipped";
-  reason?: "not_found" | "too_large";
+  reason?: "not_found" | "too_large" | "limit";
   skillId?: string;
   version?: number;
+}
+
+export const MAX_PUBLIC_IMPORT_MS = 60_000;
+export const MAX_PUBLIC_IMPORT_BYTES = 8 * 1024 * 1024;
+
+export interface ImportLimits {
+  maxMs?: number;
+  maxBytes?: number;
 }
 
 export interface ImportResult {
@@ -240,15 +248,58 @@ export async function importSkills(
   repo: string,
   paths: string[],
   access: GithubRepositoryAccess,
+  limits?: ImportLimits,
 ): Promise<ImportResult> {
+  const deadline = limits ? Date.now() + (limits.maxMs ?? MAX_PUBLIC_IMPORT_MS) : null;
   const sha = await resolveRepoHeadSha(repo, access);
   const results: ImportOutcome[] = [];
-  for (const path of [...new Set(paths)]) {
-    const file = await fetchSkillFileAtCommit(repo, path, sha, access);
+  const distinctPaths = [...new Set(paths)];
+  const maxBytes = limits ? (limits.maxBytes ?? MAX_PUBLIC_IMPORT_BYTES) : null;
+  let readBytes = 0;
+  const skipRemaining = (start: number) => {
+    for (const path of distinctPaths.slice(start)) {
+      results.push({ path, action: "skipped", reason: "limit" });
+    }
+  };
+  for (let index = 0; index < distinctPaths.length; index++) {
+    const path = distinctPaths[index]!;
+    const remainingMs = deadline === null ? undefined : deadline - Date.now();
+    if (
+      (remainingMs !== undefined && remainingMs <= 0) ||
+      (maxBytes !== null && readBytes >= maxBytes)
+    ) {
+      skipRemaining(index);
+      break;
+    }
+    let file: Awaited<ReturnType<typeof fetchSkillFileAtCommit>>;
+    try {
+      file = await fetchSkillFileAtCommit(
+        repo,
+        path,
+        sha,
+        access,
+        remainingMs === undefined ? undefined : Math.min(remainingMs, 8_000),
+      );
+    } catch (error) {
+      if (deadline !== null && Date.now() >= deadline) {
+        skipRemaining(index);
+        break;
+      }
+      throw error;
+    }
     if (file === null) {
       results.push({ path, action: "skipped", reason: "not_found" });
       continue;
     }
+    const returnedBytes = Math.max(
+      file.sizeBytes,
+      file.text === null ? 0 : Buffer.byteLength(file.text, "utf8"),
+    );
+    if (maxBytes !== null && readBytes + returnedBytes > maxBytes) {
+      skipRemaining(index);
+      break;
+    }
+    readBytes += returnedBytes;
     if (file.text === null) {
       results.push({ path, action: "skipped", reason: "too_large" });
       continue;
@@ -262,6 +313,10 @@ export async function importSkills(
       content,
     });
     results.push({ path, ...outcome });
+    if (deadline !== null && Date.now() >= deadline && index + 1 < distinctPaths.length) {
+      skipRemaining(index + 1);
+      break;
+    }
   }
   return { repo, sha, results };
 }

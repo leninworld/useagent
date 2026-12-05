@@ -188,7 +188,7 @@ export type SkillImportAction =
 export interface SkillImportOutcome {
   path: string;
   action: SkillImportAction;
-  reason?: "not_found" | "too_large";
+  reason?: "not_found" | "too_large" | "limit";
   skillId?: string;
   version?: number;
 }
