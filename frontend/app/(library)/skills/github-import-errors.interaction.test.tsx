@@ -16,6 +16,7 @@ let scanResponse: () => Response | Promise<Response>;
 let importResponse: () => Response | Promise<Response>;
 let scanRequests: string[];
 let importRequests: string[];
+let importedCount: number;
 let root: ReturnType<typeof createRoot> | null = null;
 let container: HTMLElement | null = null;
 
@@ -70,6 +71,7 @@ beforeEach(async () => {
   importResponse = () => new Response("unavailable", { status: 500 });
   scanRequests = [];
   importRequests = [];
+  importedCount = 0;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = String(input);
     if (path === "/api/repos") {
@@ -90,7 +92,13 @@ beforeEach(async () => {
   document.body.appendChild(container);
   root = createRoot(container);
   await act(async () => {
-    root?.render(<GithubImportSection onImported={() => {}} />);
+    root?.render(
+      <GithubImportSection
+        onImported={() => {
+          importedCount += 1;
+        }}
+      />,
+    );
   });
   await flush();
 });
@@ -202,6 +210,53 @@ describe("GithubImportSection failures", () => {
     );
   });
 
+  test("a 429 scan names the GitHub rate limit", async () => {
+    scanResponse = () => Response.json({ error: "upstream detail" }, { status: 429 });
+    await typePublicRepo("https://github.com/pub/skills");
+    await click(button("Scan repository", container ?? document.body));
+
+    expect(container?.textContent).toContain("GitHub rate limit was reached. Try again later.");
+  });
+
+  test("a 413 scan shows the server size message", async () => {
+    scanResponse = () =>
+      Response.json(
+        { error: "pub/huge is too large to scan (1954 MB; the limit is 1024 MB)." },
+        { status: 413 },
+      );
+    await typePublicRepo("https://github.com/pub/huge");
+    await click(button("Scan repository", container ?? document.body));
+
+    expect(container?.textContent).toContain(
+      "pub/huge is too large to scan (1954 MB; the limit is 1024 MB).",
+    );
+  });
+
+  test("a 429 import names the GitHub rate limit", async () => {
+    scanResponse = () =>
+      Response.json({
+        repo: "acme/skills",
+        sha: "1234567890",
+        candidates: [
+          {
+            path: "skills/review/SKILL.md",
+            name: "Review changes",
+            description: "Review a change carefully.",
+            sizeBytes: 120,
+            alreadyImported: false,
+          },
+        ],
+        skipped: [],
+        truncated: false,
+      });
+    importResponse = () => Response.json({ error: "limited" }, { status: 429 });
+    await chooseRepo();
+    await click(button("Scan repository", container ?? document.body));
+    await click(button("Import selected", container ?? document.body));
+
+    expect(container?.textContent).toContain("GitHub rate limit was reached. Try again later.");
+  });
+
   test("keeps a scan when the pasted value still names the same repository", async () => {
     scanResponse = () =>
       Response.json({
@@ -227,7 +282,7 @@ describe("GithubImportSection failures", () => {
     expect(scanRequests).toEqual(["/api/skills/import/scan?repo=pub%2Fskills"]);
   });
 
-  test("drops an import result when the repository changes before it arrives", async () => {
+  test("refreshes the library but drops per-repo state after a repository change", async () => {
     const sharedPath = "skills/shared/SKILL.md";
     scanResponse = () =>
       Response.json({
@@ -284,6 +339,7 @@ describe("GithubImportSection failures", () => {
 
     expect(container?.textContent).toContain("New candidate");
     expect(container?.textContent).not.toContain("Imported");
+    expect(importedCount).toBe(1);
   });
 
   test("keeps the newest import result after selecting A then B then A", async () => {
@@ -344,6 +400,118 @@ describe("GithubImportSection failures", () => {
       '{"repo":"pub/alpha","paths":["skills/shared/SKILL.md"]}',
       '{"repo":"pub/alpha","paths":["skills/shared/SKILL.md"]}',
     ]);
+  });
+
+  test("enables import after a rescan finishes before an older import", async () => {
+    const path = "skills/shared/SKILL.md";
+    const scanResult = (name: string) =>
+      Response.json({
+        repo: "pub/skills",
+        sha: name,
+        candidates: [
+          {
+            path,
+            name,
+            description: "Current scan candidate.",
+            sizeBytes: 120,
+            alreadyImported: false,
+          },
+        ],
+        skipped: [],
+        truncated: false,
+      });
+    scanResponse = () => scanResult("First candidate");
+    let resolveImport: ((response: Response) => void) | undefined;
+    importResponse = () =>
+      new Promise<Response>((resolve) => {
+        resolveImport = resolve;
+      });
+    await typePublicRepo("github.com/pub/skills");
+    await click(button("Scan repository", container ?? document.body));
+    await click(button("Import selected", container ?? document.body));
+
+    scanResponse = () => scanResult("Rescanned candidate");
+    await click(button("Scan repository", container ?? document.body));
+    const importButton = button("Import selected", container ?? document.body);
+    expect(importButton.disabled).toBe(false);
+
+    resolveImport?.(
+      Response.json({
+        repo: "pub/skills",
+        sha: "old-import",
+        results: [{ path, action: "created", skillId: "old", version: 1 }],
+      }),
+    );
+    await flush();
+
+    expect(container?.textContent).toContain("Rescanned candidate");
+    expect(button("Import selected", container ?? document.body).disabled).toBe(false);
+    expect(container?.textContent).not.toContain("Imported");
+  });
+
+  test("enables import when an older import finishes before the rescan", async () => {
+    const path = "skills/shared/SKILL.md";
+    scanResponse = () =>
+      Response.json({
+        repo: "pub/skills",
+        sha: "first-scan",
+        candidates: [
+          {
+            path,
+            name: "First candidate",
+            description: "Original scan candidate.",
+            sizeBytes: 120,
+            alreadyImported: false,
+          },
+        ],
+        skipped: [],
+        truncated: false,
+      });
+    let resolveImport: ((response: Response) => void) | undefined;
+    importResponse = () =>
+      new Promise<Response>((resolve) => {
+        resolveImport = resolve;
+      });
+    await typePublicRepo("github.com/pub/skills");
+    await click(button("Scan repository", container ?? document.body));
+    await click(button("Import selected", container ?? document.body));
+
+    let resolveRescan: ((response: Response) => void) | undefined;
+    scanResponse = () =>
+      new Promise<Response>((resolve) => {
+        resolveRescan = resolve;
+      });
+    await click(button("Scan repository", container ?? document.body));
+    resolveImport?.(
+      Response.json({
+        repo: "pub/skills",
+        sha: "old-import",
+        results: [{ path, action: "created", skillId: "old", version: 1 }],
+      }),
+    );
+    await flush();
+    resolveRescan?.(
+      Response.json({
+        repo: "pub/skills",
+        sha: "second-scan",
+        candidates: [
+          {
+            path,
+            name: "Rescanned candidate",
+            description: "Current scan candidate.",
+            sizeBytes: 120,
+            alreadyImported: false,
+          },
+        ],
+        skipped: [],
+        truncated: false,
+      }),
+    );
+    await flush();
+
+    expect(container?.textContent).toContain("Rescanned candidate");
+    expect(button("Import selected", container ?? document.body).disabled).toBe(false);
+    expect(container?.textContent).not.toContain("Imported");
   });
 
   test("drops a scan result when the repository changes before it arrives", async () => {
