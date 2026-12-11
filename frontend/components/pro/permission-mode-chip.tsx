@@ -6,7 +6,7 @@ import {
   autoApplyEditsHint,
   type PermissionMode,
   type PermissionModeControlProps,
-  permissionModeOffered,
+  selectablePermissionModes,
 } from "@/components/chat/permission-mode";
 import { AddMenuDivider } from "@/components/chat/composer-add-menu";
 import {
@@ -22,6 +22,7 @@ import { cx } from "@/utils/cx";
 const FACE_FOR_MODE: Record<PermissionMode, ComposerPermission> = {
   "read-only": "plan",
   "approval-required": "manual",
+  "safe-operations": "safe",
   "auto-accept-edits": "auto",
   auto: "auto",
   "full-access": "bypass",
@@ -31,6 +32,7 @@ const FACE_FOR_MODE: Record<PermissionMode, ComposerPermission> = {
 const MODE_FOR_FACE: Record<ComposerPermission, PermissionMode> = {
   plan: "read-only",
   manual: "approval-required",
+  safe: "safe-operations",
   auto: "auto-accept-edits",
   bypass: "full-access",
 };
@@ -40,7 +42,7 @@ const BYPASS_ONLY =
 
 /** The line under the rows when the engine cannot honour anything below Bypass all. */
 function offeredHint(engine: string | undefined): string | undefined {
-  return permissionModeOffered(engine, "approval-required") ? undefined : BYPASS_ONLY;
+  return selectablePermissionModes(engine).length > 1 ? undefined : BYPASS_ONLY;
 }
 
 export function permissionModeLabel(mode: PermissionMode): string {
@@ -48,14 +50,16 @@ export function permissionModeLabel(mode: PermissionMode): string {
 }
 
 export function permissionModeOptions(engine: string | undefined): PermissionMenuOption[] {
+  const offered = new Set(selectablePermissionModes(engine));
   const titles: Record<ComposerPermission, string> = {
     auto: autoApplyEditsHint(engine),
     manual: "Asks before running a command or changing a file.",
+    safe: "Runs safe commands and non-credential file changes with a path; asks when uncertain.",
     plan: "Reads and answers; never runs commands or changes files.",
     bypass: "Runs commands and changes files without asking.",
   };
   return Object.values(COMPOSER_PERMISSIONS)
-    .filter((row) => permissionModeOffered(engine, MODE_FOR_FACE[row.id]))
+    .filter((row) => offered.has(MODE_FOR_FACE[row.id]))
     .map((row) => ({
       ...row,
       // Codex's workspace-write policy also runs workspace-bound commands unasked.

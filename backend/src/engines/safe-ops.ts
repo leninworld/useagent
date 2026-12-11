@@ -75,6 +75,8 @@ export const SAFE_OPS_RULES: readonly SafeOpsRule[] = [
   rule("delete.kubernetes", "delete-or-overwrite", "Deletes Kubernetes resources.", ["kubectl"], [["delete"]]),
   rule("delete.terraform", "delete-or-overwrite", "Destroys infrastructure through Terraform destroy or apply -destroy.", ["terraform"], [["destroy"], ["apply", "-destroy"]]),
   rule("delete.database", "delete-or-overwrite", "Runs DROP or TRUNCATE SQL through psql or mysql command text.", ["psql", "mysql"], [["-c", "DROP"], ["-c", "TRUNCATE"]]),
+  rule("execute.task-runner", "delete-or-overwrite", "Runs a task whose commands and effects cannot be inspected.", ["make", "npm", "bun", "yarn", "pnpm", "npx", "bunx", "just", "cargo", "go"]),
+  rule("execute.interpreter", "delete-or-overwrite", "Runs inline code or a script through a general-purpose interpreter whose effects cannot be inspected.", ["python", "python3", "node", "perl", "ruby", "php", "deno", "bun"]),
   rule("delete.script", "delete-or-overwrite", "Runs a script whose contents the control plane cannot inspect.", ["sh", "bash", "zsh", "dash", "ksh", "mksh", "fish"], undefined, "script"),
   rule("delete.shell-stream", "delete-or-overwrite", "Runs shell commands supplied through a pipe or heredoc.", ["sh", "bash", "zsh", "dash", "ksh", "mksh", "fish"]),
   rule("delete.unreadable", "delete-or-overwrite", "Cannot safely read a command because it is too large, malformed, or nested too deeply.", [], undefined, "unreadable"),
@@ -413,6 +415,12 @@ function credentialPath(value: string): boolean {
     path === "/etc/passwd" || path === "/etc/shadow" || path.startsWith("/etc/sudoers"));
 }
 
+/** Whether a path named outside a shell command is protected by the same
+ * credential-path policy used for mutating command operands. */
+export function safeOpsCredentialPath(value: string): boolean {
+  return credentialPath(value);
+}
+
 function credentialOperand(value: string, unsafe: boolean): boolean {
   if (credentialPath(value)) return true;
   if (!unsafe) return false;
@@ -564,6 +572,24 @@ function builtInMatches(
   operatorWords: readonly boolean[],
 ): boolean {
   switch (candidate.id) {
+    case "execute.interpreter": {
+      const python = /^python(?:\d+(?:\.\d+)*)?$/.test(program);
+      if (!python && !candidate.programs.includes(program)) return false;
+      let index = 0;
+      while (index < args.length && args[index]!.startsWith("-")) {
+        const option = args[index++]!;
+        if (["-c", "-e", "-m", "-p", "-r", "--eval", "--evaluate", "--module", "--print"].includes(option) || /^-[ce].+/.test(option)) return true;
+        if (["--require", "--import"].includes(option)) index += 1;
+      }
+      const operand = args[index];
+      if (!operand) return false;
+      if (operand === "eval") return true;
+      return operand !== "-" && !operand.startsWith("-");
+    }
+    case "execute.task-runner":
+      if (["make", "yarn", "pnpm", "npx", "bunx", "just"].includes(program)) return true;
+      return (program === "npm" || program === "bun" || program === "cargo" || program === "go") &&
+        args.some((arg) => arg === "run");
     case "overwrite.redirect": {
       return redirects(words, operatorWords).some(overwritesFile);
     }

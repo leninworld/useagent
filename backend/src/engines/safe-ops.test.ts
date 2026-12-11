@@ -34,6 +34,8 @@ const expectedRuleRows = [
   ["delete.kubernetes", "Delete or overwrite", "`kubectl`", "Deletes Kubernetes resources."],
   ["delete.terraform", "Delete or overwrite", "`terraform`", "Destroys infrastructure through Terraform destroy or apply -destroy."],
   ["delete.database", "Delete or overwrite", "`psql`, `mysql`", "Runs DROP or TRUNCATE SQL through psql or mysql command text."],
+  ["execute.task-runner", "Delete or overwrite", "`make`, `npm`, `bun`, `yarn`, `pnpm`, `npx`, `bunx`, `just`, `cargo`, `go`", "Runs a task whose commands and effects cannot be inspected."],
+  ["execute.interpreter", "Delete or overwrite", "`python`, `python3`, `node`, `perl`, `ruby`, `php`, `deno`, `bun`", "Runs inline code or a script through a general-purpose interpreter whose effects cannot be inspected."],
   ["delete.script", "Delete or overwrite", "`sh`, `bash`, `zsh`, `dash`, `ksh`, `mksh`, `fish`, and script syntax", "Runs a script whose contents the control plane cannot inspect."],
   ["delete.shell-stream", "Delete or overwrite", "`sh`, `bash`, `zsh`, `dash`, `ksh`, `mksh`, `fish`", "Runs shell commands supplied through a pipe or heredoc."],
   ["delete.unreadable", "Delete or overwrite", "unreadable shell syntax", "Cannot safely read a command because it is too large, malformed, or nested too deeply."],
@@ -139,6 +141,42 @@ describe("matchSafeOps", () => {
     "sh -c -- 'printf ready'",
   ])("does not match a safe shell string after -- in %s", (command) => {
     expect(matchSafeOps(command)).toBeNull();
+  });
+
+  test.each([
+    "python3 -c 'import shutil; shutil.rmtree(\"build\")'",
+    "node -e 'process.exit()'",
+    "perl -e 'unlink(\"x\")'",
+    "php -r 'unlink(\"x\");'",
+    "deno eval 'Deno.removeSync(\"x\")'",
+    "python3 cleanup.py",
+    "node x.js",
+  ])("keeps opaque interpreter execution pending through every wrapper: %s", (command) => {
+    for (const wrapped of directSudoBash(command)) {
+      expect(matchSafeOps(wrapped)?.rule.id).toBe("execute.interpreter");
+    }
+  });
+
+  test.each([
+    "make deploy",
+    "npm run clean",
+    "bun run reset",
+    "yarn deploy",
+    "pnpm clean",
+    "npx rimraf build",
+    "bunx rimraf build",
+    "just clean",
+    "cargo run --bin cleanup",
+    "go run cleanup.go",
+  ])("keeps task runners pending through every wrapper: %s", (command) => {
+    for (const wrapped of directSudoBash(command)) {
+      expect(matchSafeOps(wrapped)?.rule.id).toBe("execute.task-runner");
+    }
+  });
+
+  test("does not classify interpreter metadata reads as code execution", () => {
+    expect(matchSafeOps("python3 --version")).toBeNull();
+    expect(matchSafeOps("node --version")).toBeNull();
   });
 
   test.each([
@@ -848,7 +886,6 @@ describe("matchSafeOps", () => {
     "tee /dev/stderr",
     "sed s/old/new/ config",
     "sed -n s/old/new/ config",
-    "perl -pe s/old/new/ config",
     "cp a b",
     "mv a b",
   ])("does not match scoped-out overwrite form %s", (command) => {

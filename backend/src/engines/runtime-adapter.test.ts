@@ -28,6 +28,8 @@ import { scriptedFollow, v2Projection, v2ProviderThread, v2Run, v2Session, v2Sna
 import { runtimeThreadView } from "./runtime-v2-view";
 import { createForeignRunGuard, FOREIGN_RUN_REASON } from "./runtime-foreign-runs";
 import { SANDBOX_NAME_PREFIX } from "../sandboxes/sandbox-names";
+import { RuntimeApprovalError } from "./runtime-approval";
+import type { TurnProjector } from "./turn-projector";
 
 /** A runtime thread whose provider session is `sessionStatus` after its latest run `runId` in `runState`. */
 function stuckThread(
@@ -56,6 +58,48 @@ function turnContext(runId: string, overrides: Partial<EngineRunContext> = {}): 
 
 const noRead = async (): Promise<never> => { throw new Error("unexpected HTTP thread read"); };
 const noGuard = () => async () => [] as string[];
+
+function approvalTurn(sequence: number) {
+  const runId = "turn-current";
+  const threadId = `${SANDBOX_NAME_PREFIX}-thread-thread-1`;
+  return v2Snapshot(sequence, v2Projection({
+    thread: { id: threadId, runtimeMode: "approval-required", activeProviderThreadId: null },
+    runs: [v2Run({ id: runId, ordinal: 2, status: "running", completedAt: null, threadId })],
+    messages: [],
+    turnItems: [{
+      id: "approval-item",
+      threadId,
+      runId,
+      type: "approval_request",
+      status: "waiting",
+      title: null,
+      updatedAt: "x",
+      ordinal: 1,
+      requestId: "approval-1",
+      requestKind: "command",
+      prompt: "git status",
+    }],
+    runtimeRequests: [{ id: "approval-1", kind: "command", status: "pending" }],
+    providerSessions: [],
+    providerThreads: [],
+    subagents: [],
+  }, threadId));
+}
+
+function approvalProjector(): TurnProjector {
+  let applies = 0;
+  return {
+    publishedText: "done",
+    finalText: "done",
+    seen: () => new Map(),
+    steps: () => new Map(),
+    apply: async (snapshot, observe) => {
+      applies += 1;
+      for (const activity of snapshot.thread.activities) await observe?.(activity);
+      return { settled: applies >= 2, error: null, toolInFlight: false, delta: null };
+    },
+  };
+}
 
 describe("T3 run adapter gate", () => {
   test("uses a separate Cube candidate template during parity testing", () => {
@@ -964,6 +1008,72 @@ describe("T3 run adapter gate", () => {
     expect(order).toEqual(["start"]);
     expect(calls[0]?.threadId).toBe(`${SANDBOX_NAME_PREFIX}-thread-thread-1`);
     expect(deltas).toEqual(["hello", " world"]);
+  });
+
+  test("a transient Safe operations answer failure is logged and retried on the next snapshot", async () => {
+    const replies: string[] = [];
+    const steps: Array<{ kind: string; label: string; chip?: string | null }> = [];
+    const logged = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { follow } = scriptedFollow([approvalTurn(11), approvalTurn(12)]);
+      await expect(waitForRuntimeTurn(
+        turnContext("run-safe-retry", {
+          permissionMode: "safe-operations",
+          emit: async (step) => { steps.push(step); return undefined; },
+        }),
+        {} as SandboxHandle,
+        new Map(),
+        runtimeThreadView(v2Turn({ sequence: 10, runId: "turn-prior", status: "completed", text: "old" })),
+        createSecretRedactor([]),
+        {
+          followRuntimeThread: follow,
+          readThreadSnapshot: noRead,
+          guardForeignRuns: noGuard,
+          replyToRuntimeApproval: async () => {
+            replies.push("reply");
+            if (replies.length === 1) throw new RuntimeApprovalError("approval_reply_failed", 503, "try again");
+            return { alreadyAnswered: false };
+          },
+        },
+        null,
+        approvalProjector(),
+      )).resolves.toBe("done");
+      expect(replies).toHaveLength(2);
+      expect(steps).toEqual([{ label: "Allowed by Safe operations: git status", chip: "safe-operations", kind: "task" }]);
+      expect(logged).toHaveBeenCalledTimes(1);
+    } finally {
+      logged.mockRestore();
+    }
+  });
+
+  test("a raced Safe operations answer is logged once and does not fail or retry the turn", async () => {
+    let replies = 0;
+    const logged = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const { follow } = scriptedFollow([approvalTurn(11), approvalTurn(12)]);
+      await expect(waitForRuntimeTurn(
+        turnContext("run-safe-race", { permissionMode: "safe-operations" }),
+        {} as SandboxHandle,
+        new Map(),
+        runtimeThreadView(v2Turn({ sequence: 10, runId: "turn-prior", status: "completed", text: "old" })),
+        createSecretRedactor([]),
+        {
+          followRuntimeThread: follow,
+          readThreadSnapshot: noRead,
+          guardForeignRuns: noGuard,
+          replyToRuntimeApproval: async () => {
+            replies += 1;
+            throw new RuntimeApprovalError("approval_not_pending", 409, "member answered first");
+          },
+        },
+        null,
+        approvalProjector(),
+      )).resolves.toBe("done");
+      expect(replies).toBe(1);
+      expect(logged).toHaveBeenCalledTimes(1);
+    } finally {
+      logged.mockRestore();
+    }
   });
 
   test("a run the plane did not start is interrupted and never taken for the turn", async () => {

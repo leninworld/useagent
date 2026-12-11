@@ -9,6 +9,7 @@ import {
   type ApiRunLifecycle,
   type ApiRunSummary,
   type ApiStep,
+  PERMISSION_MODES,
   RUN_STATUSES,
   STEP_KINDS,
 } from "../src/wire";
@@ -81,6 +82,14 @@ describe("run/step wire boundary decoders", () => {
   test("exports the accepted enum values that derive the shared types", () => {
     expect(RUN_STATUSES).toEqual(["queued", "running", "completed", "failed"]);
     expect(STEP_KINDS).toEqual(["command", "file", "task", "done"]);
+    expect(PERMISSION_MODES).toEqual([
+      "read-only",
+      "approval-required",
+      "auto-accept-edits",
+      "safe-operations",
+      "auto",
+      "full-access",
+    ]);
   });
 
   test("decodes valid full and compact run rows", () => {
@@ -90,7 +99,7 @@ describe("run/step wire boundary decoders", () => {
   });
 
   test("keeps a reported permission mode and rejects an unknown one", () => {
-    const guarded = { ...run, permission_mode: "read-only" as const };
+    const guarded = { ...run, permission_mode: "safe-operations" as const };
     expect(decodeApiRun(guarded)).toEqual(guarded);
     expect(decodeApiRun({ ...run, permission_mode: "yolo" })).toBeNull();
   });
