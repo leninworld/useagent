@@ -31,6 +31,19 @@ describe("permission mode at the run creation boundary", () => {
     expect(threaded.thread.map((run) => run.permission_mode)).toEqual(["read-only"]);
   });
 
+  test("Safe operations persists, is reported in the thread, and is inherited by a reply", async () => {
+    const root = await createRun({ prompt: "clean up safely", permission_mode: "safe-operations" });
+    expect(root.status).toBe(201);
+    expect(await getMode(root.body.id)).toBe("safe-operations");
+    const { body: threaded } = await json<{ thread: Array<{ permission_mode: string }> }>(
+      `/api/runs/${root.body.id}?thread=1`,
+    );
+    expect(threaded.thread.map((run) => run.permission_mode)).toEqual(["safe-operations"]);
+    const reply = await createRun({ prompt: "continue", parent_run_id: root.body.id });
+    expect(reply.status).toBe(201);
+    expect(await getMode(reply.body.id)).toBe("safe-operations");
+  });
+
   test("an unknown mode is rejected 400, never a silent fallback", async () => {
     const { status, body } = await createRun({ prompt: "hello", permission_mode: "yolo" });
     expect(status).toBe(400);
@@ -62,13 +75,13 @@ describe("permission mode at the run creation boundary", () => {
     const first = await json<{ id: string }>("/api/runs", {
       method: "POST",
       headers,
-      body: { prompt: "same words", permission_mode: "read-only" },
+      body: { prompt: "same words", permission_mode: "safe-operations" },
     });
     expect(first.status).toBe(201);
     const replay = await json<{ id: string }>("/api/runs", {
       method: "POST",
       headers,
-      body: { prompt: "same words", permission_mode: "read-only" },
+      body: { prompt: "same words", permission_mode: "safe-operations" },
     });
     expect(replay.status).toBe(200);
     expect(replay.body.id).toBe(first.body.id);

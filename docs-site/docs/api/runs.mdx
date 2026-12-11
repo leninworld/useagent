@@ -188,7 +188,7 @@ Invalid limits and cursors return `400 invalid_pagination`. `next_cursor` is
 
 The messages route accepts only a JSON object containing `text`, `attachments`,
 and `permission_mode`. Attachment ids must be UUIDs. `permission_mode` may be
-`read-only`, `approval-required`, `auto-accept-edits`, `auto`, or `full-access`;
+`read-only`, `approval-required`, `auto-accept-edits`, `safe-operations`, `auto`, or `full-access`;
 omitting it keeps the thread's current mode. Errors are `400 invalid_json`,
 `400 invalid_body`, `400 invalid_idempotency_key`, `400
 reserved_idempotency_key`, `400 permission_mode_unsupported` (with `engine`),
